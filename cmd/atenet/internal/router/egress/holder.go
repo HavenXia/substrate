@@ -33,6 +33,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os/signal"
 	"slices"
 	"strconv"
@@ -49,6 +50,7 @@ import (
 	"go.ate.dev/substrate/cmd/atenet/internal/router/extproc"
 	"go.ate.dev/substrate/internal/credbundle"
 	"go.ate.dev/substrate/internal/egresspolicy"
+	"go.ate.dev/substrate/internal/linuxsys"
 	"go.ate.dev/substrate/internal/resources"
 )
 
@@ -73,6 +75,9 @@ const (
 	holderCopyBuffer   = 32 << 10
 	// holderTrimStep batches retained-buffer trims so each one copies rarely.
 	holderTrimStep = 1 << 20
+	// holderDrainStall bounds the wait for atunnel to take the last bytes
+	// before a reset, once it stops taking them.
+	holderDrainStall = 2 * time.Second
 )
 
 // DefaultHolderParkedTTL is how long a parked conn waits for its actor.
@@ -109,6 +114,10 @@ type Holder struct {
 	resumeCallTimeout    time.Duration
 	dialTimeout          time.Duration
 	requestTimeout       time.Duration
+	// lookupIP resolves the host an upstream is dialed by.
+	lookupIP func(ctx context.Context, host string) ([]netip.Addr, error)
+	// mayDial filters the addresses lookupIP returns.
+	mayDial func(netip.Addr) bool
 
 	mu sync.Mutex
 	// ctx is Serve's context.
@@ -163,18 +172,32 @@ func NewHolder(handler *Handler, cfg HolderConfig) *Holder {
 		resuming:             map[string]bool{},
 		resumeCtx:            resumeCtx,
 		resumeCancel:         resumeCancel,
+		lookupIP: func(ctx context.Context, host string) ([]netip.Addr, error) {
+			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		},
+		mayDial: holderMayDial,
 	}
 }
 
 // heldConn is one actor connection the holder owns the upstream of.
 type heldConn struct {
-	id       string
-	ref      resources.ActorRef
-	dest     string
+	id  string
+	ref resources.ActorRef
+	// dest is the address the actor dialed; port is its port.
+	dest string
+	port uint16
+	// policy decides the host the first up bytes name.
+	policy *egresspolicy.Policy
+	// upstream is nil until the first up bytes name an allowed host; set
+	// under mu.
 	upstream *net.TCPConn
 
 	// opMu serializes park and attach.
 	opMu sync.Mutex
+	// dialMu serializes up bytes that arrive before the upstream is dialed.
+	dialMu sync.Mutex
+	// firstUp holds those bytes until they name a host.
+	firstUp []byte
 
 	mu   sync.Mutex
 	cond *sync.Cond
@@ -189,7 +212,8 @@ type heldConn struct {
 	downSent int64
 	// downEOFSent records the data conn got CloseWrite after the upstream EOF.
 	downEOFSent bool
-	// upRecv counts bytes read from data conns and written to the upstream.
+	// upRecv counts bytes read from data conns and written to the upstream,
+	// or held in firstUp until it is dialed.
 	upRecv int64
 	// upClosed records the upstream got CloseWrite after a data conn EOF.
 	upClosed bool
@@ -364,6 +388,11 @@ func (s *Holder) open(ctx context.Context, att *attachment, req *http.Request, i
 		holderReject(att.tls, http.StatusForbidden)
 		return
 	}
+	if dest.IP.Unmap().IsLinkLocalUnicast() {
+		log.WarnContext(ctx, "holder policy denied", slog.Any("err", errors.New("link-local destination")))
+		holderReject(att.tls, http.StatusForbidden)
+		return
+	}
 	policy, err := s.handler.lookupPolicy(reqCtx, holderLeg, ref)
 	if err != nil {
 		holderReject(att.tls, reqErrorStatus(err))
@@ -381,24 +410,10 @@ func (s *Holder) open(ctx context.Context, att *attachment, req *http.Request, i
 		return
 	}
 
-	s.mu.Lock()
-	_, dup := s.conns[id]
-	s.mu.Unlock()
-	if dup {
-		holderReject(att.tls, http.StatusConflict)
-		return
-	}
-
-	// POC: dial the IP directly; no SNI check, no MITM, no credential injection.
-	dialer := net.Dialer{Timeout: s.dialTimeout, KeepAlive: 30 * time.Second}
-	upConn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(dest.IP.String(), strconv.Itoa(int(dest.Port))))
-	if err != nil {
-		log.WarnContext(ctx, "egress holder: upstream dial failed", slog.Any("err", err))
-		holderReject(att.tls, http.StatusBadGateway)
-		return
-	}
-
-	c := &heldConn{id: id, ref: ref, dest: req.Host, upstream: upConn.(*net.TCPConn), att: att}
+	// The upstream is dialed once the first up bytes name an allowed host
+	// (sendFirstUp).
+	// POC: no MITM and no credential injection.
+	c := &heldConn{id: id, ref: ref, dest: req.Host, port: dest.Port, policy: policy, att: att}
 	c.cond = sync.NewCond(&c.mu)
 	c.wake = newWakeTracker(mode, func(proto wireProto, why string) {
 		effective := mode
@@ -411,14 +426,12 @@ func (s *Holder) open(ctx context.Context, att *attachment, req *http.Request, i
 	s.mu.Lock()
 	if _, dup := s.conns[id]; dup {
 		s.mu.Unlock()
-		_ = upConn.Close()
 		holderReject(att.tls, http.StatusConflict)
 		return
 	}
 	s.conns[id] = c
 	s.mu.Unlock()
 
-	go s.readUpstream(c)
 	var respHeaders []string
 	if s.advertiseAddr != "" {
 		respHeaders = []string{holderAddrHeader, s.advertiseAddr}
@@ -439,10 +452,8 @@ func (a *attachment) abandon() {
 	close(a.writerDone)
 }
 
-// policyCoversPort is the rough policy check: any rule on the dialed port
-// allows the dial.
-// POC: the holder never reads SNI or Host, so hostname patterns are not
-// matched; an http rule naming hostnames is honored by its ports alone.
+// policyCoversPort is the check at open: some rule must name the dialed
+// port. The host the first up bytes name is matched later (heldConn.allows).
 func (s *Holder) policyCoversPort(ctx context.Context, ref resources.ActorRef, policy *egresspolicy.Policy, dest egresspolicy.Destination) (bool, error) {
 	if len(policy.SNIRules(dest.Port)) > 0 {
 		return true, nil
@@ -798,17 +809,17 @@ func (s *Holder) readData(c *heldConn, att *attachment) {
 			// Before the write, so the request is known before its response.
 			c.mu.Lock()
 			c.wake.up(buf[:n])
+			up := c.upstream
 			c.mu.Unlock()
-			if _, werr := c.upstream.Write(buf[:n]); werr != nil {
-				if !s.stale(c, att) {
-					s.abort(c, "writing upstream", werr)
-				}
+			var ok bool
+			if up == nil {
+				ok = s.sendFirstUp(c, att, buf[:n])
+			} else {
+				ok = s.writeUp(c, att, up, buf[:n])
+			}
+			if !ok {
 				return
 			}
-			c.mu.Lock()
-			c.upRecv += int64(n)
-			c.cond.Broadcast()
-			c.mu.Unlock()
 		}
 		if err == nil {
 			continue
@@ -820,14 +831,117 @@ func (s *Holder) readData(c *heldConn, att *attachment) {
 			s.abort(c, "data conn failed", err)
 			return
 		}
-		// A real half-close by the actor.
-		_ = c.upstream.CloseWrite()
+		// A real half-close by the actor. dialMu waits out a dial under way.
+		c.dialMu.Lock()
+		c.mu.Lock()
+		up := c.upstream
+		c.mu.Unlock()
+		c.dialMu.Unlock()
+		if up == nil {
+			c.mu.Lock()
+			sent := len(c.firstUp) > 0
+			c.mu.Unlock()
+			if sent {
+				s.deny(c, "", errors.New("the actor half-closed before naming a host"))
+			} else {
+				s.abort(c, "closed before any byte", nil)
+			}
+			return
+		}
+		_ = up.CloseWrite()
 		c.mu.Lock()
 		c.upClosed = true
 		c.mu.Unlock()
 		s.maybeFinish(c)
 		return
 	}
+}
+
+// writeUp writes p from att to the upstream and counts it. It reports
+// whether the copy goes on.
+func (s *Holder) writeUp(c *heldConn, att *attachment, up *net.TCPConn, p []byte) bool {
+	if _, err := up.Write(p); err != nil {
+		if !s.stale(c, att) {
+			s.abort(c, "writing upstream", err)
+		}
+		return false
+	}
+	c.mu.Lock()
+	c.upRecv += int64(len(p))
+	c.cond.Broadcast()
+	c.mu.Unlock()
+	return true
+}
+
+// sendFirstUp takes up bytes that arrive before the upstream is dialed. It
+// buffers them until they name a host, checks the host against the actor's
+// policy, dials it, and sends the buffer. It reports whether the copy goes
+// on.
+func (s *Holder) sendFirstUp(c *heldConn, att *attachment, p []byte) bool {
+	c.dialMu.Lock()
+	defer c.dialMu.Unlock()
+	c.mu.Lock()
+	if up := c.upstream; up != nil {
+		// Dialed for an earlier data conn while this one waited.
+		c.mu.Unlock()
+		return s.writeUp(c, att, up, p)
+	}
+	if c.closed {
+		c.mu.Unlock()
+		return false
+	}
+	c.firstUp = append(c.firstUp, p...)
+	// Counted now, so park and attach see them; they go upstream once it is
+	// dialed.
+	c.upRecv += int64(len(p))
+	c.cond.Broadcast()
+	first := c.firstUp
+	c.mu.Unlock()
+
+	host, isTLS, err := firstUpHost(first)
+	switch {
+	case errors.Is(err, errNeedMore):
+		return true
+	case err == nil && !c.allows(host, isTLS):
+		err = fmt.Errorf("no rule allows %s on port %d", host, c.port)
+	}
+	if err != nil {
+		s.deny(c, host, err)
+		return false
+	}
+	up, err := s.dialApproved(s.baseCtx(), host, c.port)
+	if errors.Is(err, errPolicyDenied) {
+		s.deny(c, host, err)
+		return false
+	}
+	if err != nil {
+		s.abortWaking(c, "upstream dial failed", err)
+		return false
+	}
+	if _, err := up.Write(first); err != nil {
+		_ = up.Close()
+		s.abortWaking(c, "writing upstream", err)
+		return false
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = up.Close()
+		return false
+	}
+	c.upstream, c.firstUp = up, nil
+	c.mu.Unlock()
+	slog.InfoContext(s.baseCtx(), "egress holder: upstream dialed", slog.String("id", c.id), slog.Any("actor", c.ref),
+		slog.String("host", host), slog.Bool("tls", isTLS), slog.String("address", up.RemoteAddr().String()))
+	go s.readUpstream(c)
+	return true
+}
+
+// deny closes c because its first up bytes name no host the policy allows.
+func (s *Holder) deny(c *heldConn, host string, err error) {
+	slog.WarnContext(s.baseCtx(), "holder policy denied", slog.String("id", c.id), slog.Any("actor", c.ref),
+		slog.String("destination", c.dest), slog.String("host", host), slog.Any("err", err))
+	s.abortWaking(c, "policy denied", err)
 }
 
 // writeDown copies retained upstream bytes from downSent to one data conn,
@@ -869,7 +983,11 @@ func (s *Holder) writeDown(c *heldConn, att *attachment) {
 		upErr := c.upstreamErr
 		c.mu.Unlock()
 		if upErr != nil {
-			s.abort(c, "upstream failed", upErr)
+			// The reset would discard what atunnel has not acknowledged.
+			linuxsys.DrainTCP(att.raw, holderDrainStall, func() bool { return s.stale(c, att) })
+			if !s.stale(c, att) {
+				s.abort(c, "upstream failed", upErr)
+			}
 			return
 		}
 		_ = att.tls.CloseWrite()
@@ -909,17 +1027,19 @@ func (s *Holder) maybeFinish(c *heldConn) {
 		return
 	}
 	c.closed = true
-	att := c.att
+	att, up := c.att, c.upstream
 	c.cond.Broadcast()
 	c.mu.Unlock()
 
 	_ = att.tls.Close()
-	_ = c.upstream.Close()
+	_ = up.Close()
 	s.remove(c)
 	slog.InfoContext(s.baseCtx(), "egress holder: connection closed", slog.String("id", c.id), slog.Any("actor", c.ref))
 }
 
-// abort closes c and its data conn at once.
+// abort closes c at once. Its data conn is reset, so atunnel resets the
+// actor socket rather than pass on an EOF that could look like the end of a
+// response.
 func (s *Holder) abort(c *heldConn, reason string, err error) {
 	c.mu.Lock()
 	if c.closed {
@@ -927,7 +1047,7 @@ func (s *Holder) abort(c *heldConn, reason string, err error) {
 		return
 	}
 	c.closed = true
-	att := c.att
+	att, up := c.att, c.upstream
 	if c.ttlTimer != nil {
 		c.ttlTimer.Stop()
 	}
@@ -935,11 +1055,30 @@ func (s *Holder) abort(c *heldConn, reason string, err error) {
 	c.mu.Unlock()
 
 	if att != nil {
+		if tcp, ok := att.raw.(*net.TCPConn); ok {
+			_ = tcp.SetLinger(0)
+		}
 		_ = att.raw.Close()
 	}
-	_ = c.upstream.Close()
+	if up != nil {
+		_ = up.Close()
+	}
 	s.remove(c)
 	slog.InfoContext(s.baseCtx(), "egress holder: connection aborted", slog.String("id", c.id), slog.Any("actor", c.ref), slog.String("reason", reason), slog.Any("err", err))
+}
+
+// abortWaking is abort for a failure the actor may wait on, such as a dial
+// that ends after park answered. A parked actor gets no upstream byte to wake
+// it, so it is resumed to see the reset, as at the TTL.
+func (s *Holder) abortWaking(c *heldConn, reason string, err error) {
+	c.mu.Lock()
+	wake := c.parked && !c.closed && c.wake.awaited()
+	c.mu.Unlock()
+	s.abort(c, reason, err)
+	if wake {
+		slog.InfoContext(s.baseCtx(), "egress holder: resuming actor for a failed parked connection", slog.String("id", c.id), slog.Any("actor", c.ref))
+		s.startResume(c.ref, true)
+	}
 }
 
 func (s *Holder) baseCtx() context.Context {

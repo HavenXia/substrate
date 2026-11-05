@@ -17,11 +17,13 @@ package egress
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"syscall"
@@ -46,6 +48,7 @@ type logRecord struct {
 	Wake     any    `json:"wake"`
 	Reason   string `json:"reason"`
 	Fallback bool   `json:"fallback"`
+	Host     string `json:"host"`
 }
 
 func records(logs *lockedBuffer, msg string) []logRecord {
@@ -172,6 +175,31 @@ func TestHolderWakeTruncated(t *testing.T) {
 	if got := decisions(logs, "c1"); strings.Join(got, ",") != "true truncated" {
 		t.Fatalf("wake decisions = %q, want one truncated wake", got)
 	}
+}
+
+// A dial that fails after park answered resumes the actor: no upstream byte
+// will.
+func TestHolderDialFailureWhileParkedResumes(t *testing.T) {
+	env := newHolderTestEnv(t)
+	release := make(chan struct{})
+	env.holder.lookupIP = func(context.Context, string) ([]netip.Addr, error) {
+		<-release
+		return nil, errors.New("no answer")
+	}
+	const dest = "192.0.2.1:80"
+	const req = "GET /slow HTTP/1.1\r\nHost: up.test\r\n\r\n"
+	cert := env.actorCA.actorCert(t, holderTestActor)
+	open := env.do(t, cert, holderOpOpen, "c1", dest)
+	wantHolderStatus(t, open, http.StatusOK)
+	if _, err := io.WriteString(open, req); err != nil {
+		t.Fatal(err)
+	}
+	// Park stops waiting for the dial after parkWait.
+	wantHolderStatus(t, env.do(t, cert, holderOpPark, "c1", dest, offsets(0, int64(len(req)))...), http.StatusOK)
+	noResume(t, env, 0, "while the dial runs")
+	close(release)
+	eventually(t, "a resume", func() bool { return env.client.resumeCalls.Load() == 1 })
+	eventually(t, "the connection to be released", func() bool { return env.holder.connCount() == 0 })
 }
 
 // A decision made while park is still detaching judges from the actor's
@@ -349,7 +377,7 @@ func TestHolderWakeResponseEnd(t *testing.T) {
 func TestHolderWakeOpaqueFallsBack(t *testing.T) {
 	logs := captureLogs(t)
 	env := newHolderTestEnv(t)
-	hello := "\x16\x03\x01\x00\x08client-h"
+	hello := string(clientHello(t, "up.test"))
 	reply := make(chan struct{})
 	dest := startUpstream(t, func(c *net.TCPConn) {
 		defer c.Close()
@@ -397,9 +425,10 @@ func parkThenWake(t *testing.T, env *holderTestEnv, id string, minCalls int32) <
 	t.Helper()
 	ended := make(chan struct{})
 	reply := make(chan struct{})
+	hello := clientHello(t, "up.test")
 	dest := startUpstream(t, func(c *net.TCPConn) {
 		defer c.Close()
-		if _, err := io.ReadFull(c, make([]byte, 3)); err != nil {
+		if _, err := io.ReadFull(c, make([]byte, len(hello))); err != nil {
 			return
 		}
 		<-reply
@@ -410,10 +439,10 @@ func parkThenWake(t *testing.T, env *holderTestEnv, id string, minCalls int32) <
 	cert := env.actorCA.actorCert(t, holderTestActor)
 	open := env.do(t, cert, holderOpOpen, id, dest)
 	wantHolderStatus(t, open, http.StatusOK)
-	if _, err := open.Write([]byte("req")); err != nil {
+	if _, err := open.Write(hello); err != nil {
 		t.Fatal(err)
 	}
-	wantHolderStatus(t, env.do(t, cert, holderOpPark, id, dest, offsets(0, 3)...), http.StatusOK)
+	wantHolderStatus(t, env.do(t, cert, holderOpPark, id, dest, offsets(0, int64(len(hello)))...), http.StatusOK)
 	close(reply)
 	eventually(t, "the resume loop", func() bool { return env.client.resumeCalls.Load() >= minCalls })
 	return ended
@@ -446,14 +475,16 @@ func TestHolderSIGTERMStopsResumes(t *testing.T) {
 	env.holder.requestResume(holderTestActor)
 	noResume(t, env, calls, "a resume requested after SIGTERM")
 
-	if _, err := attached.Write([]byte("ping")); err != nil {
+	hello := string(clientHello(t, "up.test"))
+	if _, err := io.WriteString(attached, hello); err != nil {
 		t.Fatal(err)
 	}
-	if got := readN(t, attached, 4); got != "ping" {
-		t.Fatalf("attached conn echoed %q, want ping", got)
+	if got := readN(t, attached, len(hello)); got != hello {
+		t.Fatalf("attached conn echoed %q, want the ClientHello", got)
 	}
-	wantHolderStatus(t, env.do(t, cert, holderOpPark, "attached", echo, offsets(4, 4)...), http.StatusServiceUnavailable)
-	wantHolderStatus(t, env.do(t, cert, holderOpAttach, "parked", echo, offsets(0, 3)...), http.StatusNotFound)
+	up := int64(len(hello))
+	wantHolderStatus(t, env.do(t, cert, holderOpPark, "attached", echo, offsets(up, up)...), http.StatusServiceUnavailable)
+	wantHolderStatus(t, env.do(t, cert, holderOpAttach, "parked", echo, offsets(0, up)...), http.StatusNotFound)
 
 	stops := records(logs, "egress holder stopping: resume loops stopped, parked connections dropped")
 	if len(stops) != 1 || stops[0].Reason != "SIGTERM" {
@@ -466,6 +497,8 @@ func TestHolderSIGTERMStopsResumes(t *testing.T) {
 func TestHolderContextCancelStopsResumes(t *testing.T) {
 	env := newHolderTestEnv(t)
 	h := NewHolder(New(env.client, env.actorCA.loadRoots, 0, nil), HolderConfig{ServingCertPath: env.bundle})
+	h.lookupIP = holderTestLookup
+	h.mayDial = holderTestMayDial
 	h.parkWait = 200 * time.Millisecond
 	h.resumeBackoffInitial = 10 * time.Millisecond
 	h.resumeBackoffMax = 10 * time.Millisecond

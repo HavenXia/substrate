@@ -853,14 +853,18 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 			phaselog.CheckpointDurationKey, err, timing.phases())
 	}()
 
-	// POC: a MEMORY checkpoint of a hold-mode actor hands its egress
-	// connections over instead of closing them in Deactivate.
+	// POC: a MEMORY checkpoint of a hold-mode actor, unless it may be a
+	// golden snapshot, hands its egress connections over instead of closing
+	// them in Deactivate.
 	var handoff *egresshandoff.Frozen
-	if h := s.lookupActor(req.GetActorUid()); h != nil && h.holdEgress && fidelity == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+	if h := s.lookupActor(req.GetActorUid()); h != nil && h.holdEgress {
 		s.actorsMu.RLock()
 		network := h.network
 		s.actorsMu.RUnlock()
-		if network != nil {
+		if ok, why := egresshandoff.CheckpointHandsOff(req); !ok {
+			slog.InfoContext(ctx, "egress-handoff: egress connections close as usual",
+				slog.String("actorUID", req.GetActorUid()), slog.String("why", why))
+		} else if network != nil {
 			handoff = egresshandoff.Freeze(ctx, s.tunnel.Egress, req.GetActorUid(), network.Network.GatewayNetNS)
 		}
 	}
@@ -1268,14 +1272,14 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	}
 	// POC: recreate handed-off egress sockets before runsc create, while the
 	// new gateway namespace has nothing that could answer for them. Only a
-	// MEMORY restore brings back the actor's side of these connections.
+	// MEMORY restore brings back the actor's side of these connections; the
+	// others have the holder drop them.
 	var handoff *egresshandoff.Restored
 	if holdEgress && egress != nil {
 		if fidelity == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
 			handoff = egresshandoff.Restore(ctx, attribution.UID, hosted.network.Network.GatewayNetNS, checkpointDir)
 		} else {
-			slog.InfoContext(ctx, "egress-handoff: not a MEMORY restore; ignoring any handoff file",
-				slog.String("actorUID", attribution.UID), slog.String("fidelity", fidelity.String()))
+			handoff = egresshandoff.Discard(ctx, attribution.UID, checkpointDir)
 		}
 	}
 	if handoff != nil {
@@ -1364,7 +1368,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	}
 
 	// POC: the sandbox owns the actor's side again; let the handed-off
-	// connections through and resume relaying them.
+	// connections through and resume relaying them, and drop the rest.
 	if handoff != nil {
 		handoff.Adopt(ctx, s.tunnel.Egress)
 	}

@@ -240,10 +240,17 @@ func (f *handoffFixture) fillQueues(t *testing.T, clientPending bool) {
 	if err := lockHandoff(f.n.GatewayNetNS, []HandoffTuple{f.tuple}, true, false); err != nil {
 		t.Fatalf("lockHandoff from the actor: %v", err)
 	}
+	clientSegs := tcpCounter(t, f.n.RuntimeNetNS, "OutSegs")
 	writeString(t, f.server, "S1b")
 	waitFor(t, "S1b to arrive unacked", func() bool {
 		return sockIoctl(t, f.client, unix.SIOCINQ) == len("S1b") &&
 			sockIoctl(t, f.server, unix.SIOCOUTQ) == len("S1b") && sockIoctl(t, f.server, unix.SIOCOUTQNSD) == 0
+	})
+	// Wait out the client's delayed ACK, so this lock drops it. Sent after the
+	// rebuild, it would create a REDIRECT conntrack entry that maps the
+	// restored socket's packets even without the handoff NAT.
+	waitFor(t, "the client to ack S1b", func() bool {
+		return tcpCounter(t, f.n.RuntimeNetNS, "OutSegs") > clientSegs
 	})
 
 	if err := LockHandoff(f.n.GatewayNetNS, []HandoffTuple{f.tuple}); err != nil {

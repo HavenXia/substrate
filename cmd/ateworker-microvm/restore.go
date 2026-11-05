@@ -181,10 +181,11 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	if _, err := s.hostActor(ctx, attribution, resumesGuest, p.size.MemoryBytes); err != nil {
 		return nil, err
 	}
+	// POC: a cold boot has no actor side to hand the connections back to;
+	// the holder drops them once its egress is active.
+	var discarded *egresshandoff.Restored
 	if p.holdEgress && !resumesGuest {
-		// POC: a cold boot has no actor side to hand the connections back to.
-		slog.InfoContext(ctx, "egress-handoff: not a MEMORY restore; ignoring any handoff file",
-			slog.String("actorUID", attribution.UID), slog.String("fidelity", req.GetFidelity().String()))
+		discarded = egresshandoff.Discard(ctx, attribution.UID, restoreDir)
 	}
 	defer func() {
 		if retErr != nil {
@@ -243,6 +244,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	default:
 		return nil, apierror.InvalidArgument("unsupported snapshot fidelity: %v", scope)
 	}
+	discarded.Adopt(ctx, s.tunnel.Egress)
 
 	s.actorLogger.EmitLifecycleLog(ctx, "Actor restored", attribution)
 	return &ateworkerpb.RestoreWorkloadResponse{WorkerEpoch: epoch}, nil

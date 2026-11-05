@@ -63,13 +63,37 @@ func TestWake(t *testing.T) {
 	}
 }
 
+// Only a MEMORY checkpoint hands connections off, and not one that may be a
+// golden snapshot: an actor named like a UUID in its template's atespace.
+func TestCheckpointHandsOff(t *testing.T) {
+	const uuid = "0b8a3c52-6f1e-4d6b-9a8e-2f7c1d4e5a6b"
+	req := func(atespace, name, templateAtespace string, fidelity ateworkerpb.SnapshotFidelity) *ateworkerpb.CheckpointWorkloadRequest {
+		return &ateworkerpb.CheckpointWorkloadRequest{Atespace: atespace, ActorName: name, ActorTemplateAtespace: templateAtespace, Fidelity: fidelity}
+	}
+	memory := ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY
+	for _, tc := range []struct {
+		name string
+		req  *ateworkerpb.CheckpointWorkloadRequest
+		want bool
+	}{
+		{"MEMORY", req("poc", "my-actor", "poc", memory), true},
+		{"ROOTFS", req("poc", "my-actor", "poc", ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS), false},
+		{"golden actor", req("poc", uuid, "poc", memory), false},
+		{"UUID name, template elsewhere", req("poc", uuid, "shared", memory), true},
+	} {
+		if got, why := CheckpointHandsOff(tc.req); got != tc.want || (!got && why == "") {
+			t.Errorf("%s: got %v (%q), want %v", tc.name, got, why, tc.want)
+		}
+	}
+}
+
 func TestHandoffFile(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := readFile(dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing file: got %v, want ErrNotExist", err)
 	}
 
-	want := &handoffFile{Version: fileVersion, Conns: []handoffConn{{
+	want := &handoffFile{Version: fileVersion, ActorUID: "uid-1", Conns: []handoffConn{{
 		ID: "abc", Destination: "10.96.1.2:80", HolderAddr: "10.0.0.7:15443", UpSent: 123, DownWritten: 456,
 		TCP: &tcprepair.State{SendSeq: 7, SendQueue: []byte("queued"), Unsent: 2},
 	}}}
@@ -87,7 +111,7 @@ func TestHandoffFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c := got.Conns[0]; len(got.Conns) != 1 || c.ID != "abc" || c.Destination != "10.96.1.2:80" || c.HolderAddr != "10.0.0.7:15443" ||
+	if c := got.Conns[0]; got.ActorUID != "uid-1" || len(got.Conns) != 1 || c.ID != "abc" || c.Destination != "10.96.1.2:80" || c.HolderAddr != "10.0.0.7:15443" ||
 		c.UpSent != 123 || c.DownWritten != 456 || c.TCP.SendSeq != 7 || string(c.TCP.SendQueue) != "queued" || c.TCP.Unsent != 2 {
 		t.Fatalf("round trip: got %+v", got)
 	}

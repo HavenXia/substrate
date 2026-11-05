@@ -238,6 +238,52 @@ func TestIdleTimeoutClosesIdleKeepAliveConn(t *testing.T) {
 	waitFor(t, logs, "conn closed while idle remote="+conn.LocalAddr().String())
 }
 
+// /upload reads a body that arrives in pieces and replies, sec seconds after
+// the body ends, with its byte count and sha256.
+func TestUploadRepliesAfterBodyWithCountAndSHA256(t *testing.T) {
+	logs := captureLog(t)
+	srv := httptest.NewServer(newMux())
+	defer srv.Close()
+
+	piece := bytes.Repeat([]byte("upload-"), 1000)
+	pr, pw := io.Pipe()
+	var bodyEnd time.Time
+	go func() {
+		for range 3 {
+			pw.Write(piece)
+			time.Sleep(100 * time.Millisecond)
+		}
+		bodyEnd = time.Now()
+		pw.Close()
+	}()
+	resp, err := http.Post(srv.URL+"/upload?sec=0.2", "application/octet-stream", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	if wait := time.Since(bodyEnd); wait < 200*time.Millisecond {
+		t.Errorf("replied %s after the body ended, want >= 200ms", wait)
+	}
+
+	var reply uploadReply
+	if err := json.Unmarshal(body, &reply); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(bytes.Repeat(piece, 3))
+	if reply.Kind != "upload" || reply.Bytes != int64(3*len(piece)) || reply.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Errorf("reply %+v, want %d bytes with sha256 %x", reply, 3*len(piece), sum)
+	}
+	waitFor(t, logs, "body done bytes=21000 sha256="+reply.SHA256)
+	waitFor(t, logs, " status=200 bytes=")
+}
+
 func waitFor(t *testing.T, logs *syncBuffer, substr string) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

@@ -158,7 +158,7 @@ func (f *Frozen) Dump(ctx context.Context, dir string) {
 		return
 	}
 	start := time.Now()
-	handoff := handoffFile{Version: fileVersion}
+	handoff := handoffFile{Version: fileVersion, ActorUID: f.actorUID}
 	var failed, dumped []egress.FrozenConn
 	defer func() { closeAndDrop(ctx, f.actorUID, failed) }()
 	for _, c := range f.conns {
@@ -194,6 +194,9 @@ func (f *Frozen) Dump(ctx context.Context, dir string) {
 			slog.String("actorUID", f.actorUID), slog.Any("err", err))
 		failed = append(failed, dumped...)
 		return
+	}
+	for _, c := range dumped {
+		c.Release()
 	}
 	slog.InfoContext(ctx, "egress-handoff: wrote handoff file",
 		slog.String("actorUID", f.actorUID), slog.String("path", filepath.Join(dir, FileName)),
@@ -245,6 +248,7 @@ func closeAndDrop(ctx context.Context, actorUID string, conns []egress.FrozenCon
 	for _, c := range conns {
 		_ = c.Conn.SetLinger(0)
 		_ = c.Conn.Close()
+		c.Release()
 		wg.Go(func() {
 			if err := c.Drop(ctx); err != nil {
 				slog.WarnContext(ctx, "egress-handoff: holder did not drop the connection; it stays parked until its TTL",
@@ -264,6 +268,9 @@ type Restored struct {
 	locked bool
 	kicked bool
 	conns  []egress.AdoptedConn
+	// drop are the connections in the file that are not restored; Adopt has
+	// the holder drop them.
+	drop []egress.AdoptedConn
 }
 
 // Restore recreates the sockets in dir's handoff file in the new gateway
@@ -294,33 +301,47 @@ func restore(ctx context.Context, actorUID string, gatewayNS netns.Handle, dir s
 	if err != nil {
 		slog.WarnContext(ctx, "egress-handoff: unreadable handoff file; its connections reset",
 			slog.String("actorUID", actorUID), slog.Any("err", err))
-		return nil
+		return dropOnly(actorUID, handoff)
 	}
+	if handoff.ActorUID != actorUID {
+		slog.WarnContext(ctx, "egress-handoff: handoff file belongs to another actor; its connections reset",
+			slog.String("actorUID", actorUID), slog.String("owner", handoff.ActorUID))
+		return dropOnly(actorUID, handoff)
+	}
+	r := &Restored{actorUID: actorUID, gatewayNS: gatewayNS}
 	var conns []handoffConn
 	var tuples []actornet.HandoffTuple
 	for _, c := range handoff.Conns {
 		if c.TCP == nil {
 			slog.WarnContext(ctx, "egress-handoff: handoff entry has no TCP state; skipping it",
 				slog.String("actorUID", actorUID), slog.String("connID", c.ID))
+			r.drop = append(r.drop, c.parked())
 			continue
 		}
 		tuple, err := handoffTuple(c.TCP.Remote, c.TCP.Local, c.Destination)
 		if err != nil {
 			slog.WarnContext(ctx, "egress-handoff: cannot restore connection; skipping it",
 				slog.String("actorUID", actorUID), slog.String("connID", c.ID), slog.Any("err", err))
+			r.drop = append(r.drop, c.parked())
 			continue
 		}
 		conns = append(conns, c)
 		tuples = append(tuples, tuple)
 	}
 	if len(conns) == 0 {
-		return nil
+		return r.orNil()
+	}
+	dropAll := func() *Restored {
+		for _, c := range conns {
+			r.drop = append(r.drop, c.parked())
+		}
+		return r
 	}
 	if lock {
 		if err := actornet.LockHandoff(gatewayNS, tuples); err != nil {
 			slog.WarnContext(ctx, "egress-handoff: lock failed; connections reset",
 				slog.String("actorUID", actorUID), slog.Any("err", err))
-			return nil
+			return dropAll()
 		}
 	}
 	if err := actornet.InstallHandoffNAT(gatewayNS, tuples); err != nil {
@@ -331,19 +352,24 @@ func restore(ctx context.Context, actorUID string, gatewayNS netns.Handle, dir s
 				slog.WarnContext(ctx, "egress-handoff: unlock failed", slog.String("actorUID", actorUID), slog.Any("err", err))
 			}
 		}
-		return nil
+		return dropAll()
 	}
 	msg := "egress-handoff: installed NAT in the gateway namespace"
 	if lock {
 		msg = "egress-handoff: locked connections and installed NAT in the gateway namespace"
 	}
 	slog.InfoContext(ctx, msg, slog.String("actorUID", actorUID), slog.Int("conns", len(tuples)))
-	r := &Restored{actorUID: actorUID, gatewayNS: gatewayNS, locked: lock}
+	r.locked = lock
+	var restored []actornet.HandoffTuple
 	for i, c := range conns {
 		conn, tail, err := tcprepair.Restore(ctx, gatewayNS, c.TCP)
 		if err != nil {
 			slog.WarnContext(ctx, "egress-handoff: socket restore failed; connection resets",
 				slog.String("actorUID", actorUID), slog.String("connID", c.ID), tupleAttr(tuples[i]), slog.Any("err", err))
+			r.drop = append(r.drop, c.parked())
+			if err := actornet.RemoveHandoffNAT(gatewayNS, tuples[i]); err != nil {
+				slog.WarnContext(ctx, "egress-handoff: removing NAT rules failed", slog.String("actorUID", actorUID), tupleAttr(tuples[i]), slog.Any("err", err))
+			}
 			continue
 		}
 		slog.InfoContext(ctx, "egress-handoff: restored connection",
@@ -357,12 +383,108 @@ func restore(ctx context.Context, actorUID string, gatewayNS netns.Handle, dir s
 			ID: c.ID, Destination: c.Destination, HolderAddr: c.HolderAddr, Conn: conn,
 			UpSent: c.UpSent, DownWritten: c.DownWritten, UnsentTail: tail,
 		})
+		restored = append(restored, tuples[i])
 	}
+	r.removeNATOnClose(ctx, restored)
 	slog.InfoContext(ctx, "egress-handoff: restored sockets",
 		slog.String("actorUID", actorUID), slog.Int("restored", len(r.conns)), slog.Int("inFile", len(handoff.Conns)),
 		slog.Duration("elapsed", time.Since(start)))
 	// Returned even if empty, so Kick removes the lock.
 	return r
+}
+
+// Discard reads dir's handoff file for a restore that does not bring the
+// actor's sockets back (below MEMORY fidelity). Adopt, once the actor's
+// egress is active, has the holder drop the connections rather than wake the
+// actor for them. It returns nil if there is no file.
+func Discard(ctx context.Context, actorUID, dir string) *Restored {
+	handoff, err := readFile(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		slog.WarnContext(ctx, "egress-handoff: unreadable handoff file", slog.String("actorUID", actorUID), slog.Any("err", err))
+	}
+	r := dropOnly(actorUID, handoff)
+	if r != nil {
+		slog.InfoContext(ctx, "egress-handoff: this restore does not bring connections back; they will be dropped",
+			slog.String("actorUID", actorUID), slog.Int("conns", len(r.drop)))
+	}
+	return r
+}
+
+// dropOnly returns a Restored that only drops handoff's connections, or nil
+// if it names none.
+func dropOnly(actorUID string, handoff *handoffFile) *Restored {
+	r := &Restored{actorUID: actorUID, gatewayNS: -1}
+	if handoff != nil {
+		for _, c := range handoff.Conns {
+			r.drop = append(r.drop, c.parked())
+		}
+	}
+	return r.orNil()
+}
+
+func (r *Restored) orNil() *Restored {
+	if len(r.conns) == 0 && len(r.drop) == 0 {
+		return nil
+	}
+	return r
+}
+
+// parked is c as Proxy.DropParked reads it.
+func (c handoffConn) parked() egress.AdoptedConn {
+	return egress.AdoptedConn{ID: c.ID, Destination: c.Destination, HolderAddr: c.HolderAddr}
+}
+
+// removeNATOnClose has each restored connection remove its NAT rules once it
+// closes. A duplicate of the namespace handle stays valid until the last one
+// has.
+func (r *Restored) removeNATOnClose(ctx context.Context, tuples []actornet.HandoffTuple) {
+	if len(r.conns) == 0 {
+		return
+	}
+	fd, err := unix.FcntlInt(uintptr(r.gatewayNS), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		slog.WarnContext(ctx, "egress-handoff: cannot hold the gateway namespace; NAT rules stay until it goes",
+			slog.String("actorUID", r.actorUID), slog.Any("err", err))
+		return
+	}
+	nat := &natRules{actorUID: r.actorUID, ns: netns.Handle(fd), open: len(r.conns)}
+	for i := range r.conns {
+		r.conns[i].OnClose = nat.remover(tuples[i])
+	}
+}
+
+// natRules removes restored connections' NAT rules as they close, and closes
+// its namespace handle after the last.
+type natRules struct {
+	actorUID string
+	ns       netns.Handle
+
+	mu   sync.Mutex
+	open int
+}
+
+func (n *natRules) remover(t actornet.HandoffTuple) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if err := actornet.RemoveHandoffNAT(n.ns, t); err != nil {
+				slog.Warn("egress-handoff: removing NAT rules of a closed connection failed",
+					slog.String("actorUID", n.actorUID), tupleAttr(t), slog.Any("err", err))
+			} else {
+				slog.Info("egress-handoff: removed NAT rules of a closed connection", slog.String("actorUID", n.actorUID), tupleAttr(t))
+			}
+			n.mu.Lock()
+			n.open--
+			last := n.open == 0
+			n.mu.Unlock()
+			if last {
+				_ = n.ns.Close()
+			}
+		})
+	}
 }
 
 // Kick runs once the sandbox owns the actor's side again: it lets the
@@ -392,13 +514,23 @@ func (r *Restored) Kick(ctx context.Context) {
 	}
 }
 
-// Adopt runs once the sandbox is restored and its egress is active: it hands
-// the sockets to atunnel, which attaches them to the holder.
+// Adopt runs once the sandbox is restored and its egress is active: it has
+// the holder drop the connections not restored, and hands the sockets to
+// atunnel, which attaches them to the holder.
 func (r *Restored) Adopt(ctx context.Context, proxy *egress.Proxy) {
 	if r == nil {
 		return
 	}
 	r.Kick(ctx)
+	if len(r.drop) > 0 {
+		if err := proxy.DropParked(r.actorUID, r.drop); err != nil {
+			slog.WarnContext(ctx, "egress-handoff: cannot drop the connections not restored; they stay parked until their TTL",
+				slog.String("actorUID", r.actorUID), slog.Any("err", err))
+		} else {
+			slog.InfoContext(ctx, "egress-handoff: dropped the connections not restored", slog.String("actorUID", r.actorUID), slog.Int("conns", len(r.drop)))
+		}
+		r.drop = nil
+	}
 	conns := r.conns
 	r.conns = nil
 	if len(conns) == 0 {
@@ -427,6 +559,9 @@ func (r *Restored) Close(ctx context.Context) {
 		slog.InfoContext(ctx, "egress-handoff: restore failed; closing restored connection",
 			slog.String("actorUID", r.actorUID), slog.String("connID", c.ID))
 		_ = c.Conn.Close()
+		if c.OnClose != nil {
+			c.OnClose()
+		}
 	}
 	r.conns = nil
 }

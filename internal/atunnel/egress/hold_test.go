@@ -948,6 +948,32 @@ func TestHoldEgressDeactivateResetsHolder(t *testing.T) {
 	}
 }
 
+// A holder data conn reset, as the holder sends when the upstream resets,
+// resets the actor socket instead of handing it a FIN that could pass for
+// the end of a response.
+func TestHoldEgressHolderResetResetsActor(t *testing.T) {
+	env := newHoldTestEnv(t)
+	proxy, listener := env.startProxy(t)
+	app := dialActor(t, listener.Addr().String())
+	if _, err := app.Write([]byte("req")); err != nil {
+		t.Fatal(err)
+	}
+	upstream := env.acceptUpstream(t)
+	readExactly(t, upstream, 3)
+	if _, err := upstream.Write([]byte("partial")); err != nil {
+		t.Fatal(err)
+	}
+	readExactly(t, app, len("partial"))
+
+	held := env.holder.conn(onlyHoldConn(t, proxy).id)
+	held.mu.Lock()
+	raw := held.session.conn.(*tls.Conn).NetConn().(*net.TCPConn)
+	held.mu.Unlock()
+	_ = raw.SetLinger(0)
+	_ = raw.Close()
+	expectReset(t, app, "actor after the holder reset its data conn")
+}
+
 // A conn whose actor already half-closed is not handed off: Freeze closes it
 // and drops it at the holder.
 func TestFreezeSkipsHalfClosedConn(t *testing.T) {

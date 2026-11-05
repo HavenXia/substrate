@@ -30,9 +30,16 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"go.ate.dev/substrate/internal/linuxsys"
 )
 
-const holdCopyBufSize = 32 << 10
+const (
+	holdCopyBufSize = 32 << 10
+	// holdDrainStall bounds the wait for the actor to take the last bytes
+	// before a reset or a NAT removal, once it stops taking them.
+	holdDrainStall = 2 * time.Second
+)
 
 // FrozenConn is an actor connection stopped by Freeze and parked at the holder.
 type FrozenConn struct {
@@ -43,6 +50,16 @@ type FrozenConn struct {
 	HolderAddr      string       // holder replica that owns the conn; "" means the service address
 
 	holder *HolderClient
+	// onClose is the AdoptedConn.OnClose of a conn adopted earlier.
+	onClose func()
+}
+
+// Release runs once the caller has closed or dumped Conn. For a conn that
+// was adopted, it runs its OnClose.
+func (fc FrozenConn) Release() {
+	if fc.onClose != nil {
+		fc.onClose()
+	}
 }
 
 // Drop tells the holder this conn will not be handed off, so it closes the
@@ -62,6 +79,18 @@ type AdoptedConn struct {
 	UpSent, DownWritten int64
 	UnsentTail          []byte // from tcprepair.Restore; written to Conn before new holder bytes
 	HolderAddr          string // FrozenConn.HolderAddr
+	// OnClose, if set, runs once Conn is closed for good: Adopt fails, the
+	// conn ends, or a later Freeze closes it. If that Freeze hands it off
+	// instead, FrozenConn.Release runs it.
+	OnClose func()
+}
+
+// closeAdopted resets a conn Adopt does not take.
+func closeAdopted(ac AdoptedConn) {
+	resetActor(ac.Conn)
+	if ac.OnClose != nil {
+		ac.OnClose()
+	}
 }
 
 // holdConn is one actor connection relayed through the holder.
@@ -71,6 +100,8 @@ type holdConn struct {
 	holderAddr string
 	actor      *net.TCPConn
 	holder     net.Conn
+	// onClose is AdoptedConn.OnClose for an adopted conn.
+	onClose func()
 
 	upSent      atomic.Int64
 	downWritten atomic.Int64
@@ -97,6 +128,12 @@ func newHoldConn(id, destination, holderAddr string, actor *net.TCPConn, holder 
 func (c *holdConn) close() {
 	_ = c.actor.Close()
 	closeRaw(c.holder)
+}
+
+func (c *holdConn) runOnClose() {
+	if c.onClose != nil {
+		c.onClose()
+	}
 }
 
 // abort is close for a conn that did not end on its own: both ends see a
@@ -234,9 +271,27 @@ func (c *holdConn) copyDown(prefix []byte) (frozen bool) {
 			if c.freezing.Load() {
 				return true
 			}
+			if !errors.Is(readErr, io.EOF) {
+				// The holder resets the data conn when the upstream resets
+				// or the conn is aborted; a FIN could pass for the end of a
+				// response.
+				c.resetActorIfAttached()
+				return false
+			}
 			closeWrite(c.actor)
 			return false
 		}
+	}
+}
+
+// resetActorIfAttached resets the actor socket unless Freeze owns it, once
+// the actor has acknowledged the bytes the reset would discard.
+func (c *holdConn) resetActorIfAttached() {
+	linuxsys.DrainTCP(c.actor, holdDrainStall, c.freezing.Load)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.detached {
+		resetActor(c.actor)
 	}
 }
 
@@ -300,7 +355,13 @@ func (e *Proxy) runHold(active *activation, c *holdConn, prefix []byte) {
 		return
 	}
 	e.unregisterHold(active, c)
+	if c.onClose != nil {
+		// An adopted conn's OnClose removes the NAT rules its last bytes and
+		// FIN still need.
+		linuxsys.DrainTCP(c.actor, holdDrainStall, func() bool { return active.ctx.Err() != nil })
+	}
 	c.close()
+	c.runOnClose()
 }
 
 // Freeze stops the actor's hold-mode connections without closing them, parks
@@ -356,6 +417,7 @@ func (e *Proxy) Freeze(ctx context.Context, actorUID string) ([]FrozenConn, erro
 				slog.WarnContext(ctx, "atunnel could not freeze an egress connection; closing it",
 					slog.String("actorUID", actorUID), slog.String("connID", c.id), slog.Any("err", err))
 				c.abort()
+				c.runOnClose()
 				// Best effort, in case the holder parked it anyway.
 				dropCtx, cancel := context.WithTimeout(parkCtx, holderDropTimeout)
 				_ = active.holder.drop(dropCtx, c.holderAddr, c.id, c.destination)
@@ -398,7 +460,7 @@ func (e *Proxy) park(ctx context.Context, active *activation, c *holdConn) (Froz
 	if err := c.actor.SetDeadline(time.Time{}); err != nil {
 		return FrozenConn{}, fmt.Errorf("egress: clearing actor socket deadline: %w", err)
 	}
-	return FrozenConn{ID: c.id, Destination: c.destination, Conn: c.actor, UpSent: upSent, DownWritten: downWritten, HolderAddr: c.holderAddr, holder: active.holder}, nil
+	return FrozenConn{ID: c.id, Destination: c.destination, Conn: c.actor, UpSent: upSent, DownWritten: downWritten, HolderAddr: c.holderAddr, holder: active.holder, onClose: c.onClose}, nil
 }
 
 // Adopt attaches restored actor sockets to their parked holder connections
@@ -425,7 +487,7 @@ func (e *Proxy) Adopt(actorUID string, conns []AdoptedConn) error {
 		}
 		var wg sync.WaitGroup
 		for _, ac := range conns {
-			resetActor(ac.Conn)
+			closeAdopted(ac)
 			if holder != nil {
 				wg.Go(func() { dropParked(holder, ac) })
 			}
@@ -439,7 +501,7 @@ func (e *Proxy) Adopt(actorUID string, conns []AdoptedConn) error {
 	for i, ac := range conns {
 		wg.Go(func() {
 			if err := e.adoptOne(active, ac); err != nil {
-				resetActor(ac.Conn)
+				closeAdopted(ac)
 				errs[i] = fmt.Errorf("egress: adopting connection %s: %w", ac.ID, err)
 			}
 		})
@@ -458,13 +520,35 @@ func resetActor(conn *net.TCPConn) {
 	_ = conn.Close()
 }
 
+// DropParked tells the holder, best effort, to close parked conns the actor
+// will not get back, so they neither wake it nor wait out their TTL. Only
+// ID, Destination and HolderAddr are read. The actor's egress must be active
+// in hold mode.
+func (e *Proxy) DropParked(actorUID string, conns []AdoptedConn) error {
+	e.mu.Lock()
+	var holder *HolderClient
+	if active := e.active[actorUID]; active != nil && active.ctx.Err() == nil {
+		holder = active.holder
+	}
+	e.mu.Unlock()
+	if holder == nil {
+		return fmt.Errorf("egress: actor %s has no active hold-mode egress", actorUID)
+	}
+	var wg sync.WaitGroup
+	for _, ac := range conns {
+		wg.Go(func() { dropParked(holder, ac) })
+	}
+	wg.Wait()
+	return nil
+}
+
 // dropParked tells the holder, best effort, to close a parked conn the
 // actor no longer has, so it neither wakes the actor nor waits out its TTL.
 func dropParked(holder *HolderClient, ac AdoptedConn) {
 	ctx, cancel := context.WithTimeout(context.Background(), holderDropTimeout)
 	defer cancel()
 	if err := holder.drop(ctx, ac.HolderAddr, ac.ID, ac.Destination); err != nil {
-		slog.Warn("atunnel could not drop an egress connection it failed to adopt; it stays parked until its TTL",
+		slog.Warn("atunnel could not drop a parked egress connection; it stays parked until its TTL",
 			slog.String("connID", ac.ID), slog.Any("err", err))
 	}
 }
@@ -494,6 +578,7 @@ func (e *Proxy) adoptOne(active *activation, ac AdoptedConn) error {
 	}
 	// A later freeze parks at the same replica.
 	c := newHoldConn(ac.ID, ac.Destination, ac.HolderAddr, ac.Conn, holder)
+	c.onClose = ac.OnClose
 	c.upSent.Store(ac.UpSent)
 	// The unsent tail is already counted in DownWritten; count it again as it
 	// is written so a second freeze reports what the socket accepted.

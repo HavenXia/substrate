@@ -115,14 +115,20 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 			})
 	}()
 
-	// POC: a MEMORY checkpoint of a hold-mode actor hands its egress
-	// connections over instead of closing them in Deactivate.
+	// POC: a MEMORY checkpoint of a hold-mode actor, unless it may be a
+	// golden snapshot, hands its egress connections over instead of closing
+	// them in Deactivate.
 	var handoff *egresshandoff.Frozen
-	if h := s.lookupActor(req.GetActorUid()); h != nil && scope == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+	if h := s.lookupActor(req.GetActorUid()); h != nil {
 		s.actorsMu.RLock()
 		hold, network := h.holdEgress, h.network
 		s.actorsMu.RUnlock()
-		if hold && network != nil {
+		ok, why := egresshandoff.CheckpointHandsOff(req)
+		switch {
+		case hold && !ok:
+			slog.InfoContext(ctx, "egress-handoff: egress connections close as usual",
+				slog.String("actorUID", req.GetActorUid()), slog.String("why", why))
+		case hold && network != nil:
 			handoff = egresshandoff.Freeze(ctx, s.tunnel.Egress, req.GetActorUid(), network.Network.GatewayNetNS)
 		}
 	}

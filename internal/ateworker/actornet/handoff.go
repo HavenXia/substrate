@@ -25,6 +25,7 @@ import (
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
+	"github.com/google/nftables/userdata"
 	"golang.org/x/sys/unix"
 )
 
@@ -117,10 +118,11 @@ func UnlockHandoff(ns netns.Handle) error {
 // InstallHandoffNAT maps restored connections without conntrack, replacing
 // any earlier set. The new namespace has no conntrack entry for them, so the
 // REDIRECT mapping is gone: atunnel's first packet would leave from the
-// gateway address and draw a reset.
+// gateway address and draw a reset. Remove each connection's rules with
+// RemoveHandoffNAT once it closes.
 //
-// POC: the rules stay until the namespace goes, and SO_ORIGINAL_DST does not
-// work on these flows; atunnel must keep the destination itself.
+// POC: SO_ORIGINAL_DST does not work on these flows; atunnel must keep the
+// destination itself.
 func InstallHandoffNAT(ns netns.Handle, ts []HandoffTuple) error {
 	if err := checkHandoffTuples(ts); err != nil {
 		return err
@@ -134,21 +136,57 @@ func InstallHandoffNAT(ns netns.Handle, ts []HandoffTuple) error {
 	output := addHookChain(c, table, nftables.ChainHookOutput, handoffNATPriority)
 	for _, t := range ts {
 		original := t.Original.Addr().Unmap()
+		tag := userdata.AppendString(nil, userdata.TypeComment, handoffRuleComment(t))
 		// Actor -> Original becomes actor -> atunnel's socket.
 		pre := append(fromActorMatch(t), &expr.Notrack{})
 		pre = append(pre, setAddress(ipv4HeaderDstOffset, handoffGatewayIP)...)
 		pre = append(pre, setPort(tcpHeaderDstOffset, t.LocalPort)...)
-		c.AddRule(&nftables.Rule{Table: table, Chain: prerouting, Exprs: pre})
+		c.AddRule(&nftables.Rule{Table: table, Chain: prerouting, Exprs: pre, UserData: tag})
 		// atunnel's socket -> actor becomes Original -> actor.
 		out := append(fromGatewayMatch(t), &expr.Notrack{})
 		out = append(out, setAddress(ipv4HeaderSrcOffset, original)...)
 		out = append(out, setPort(tcpHeaderSrcOffset, t.Original.Port())...)
-		c.AddRule(&nftables.Rule{Table: table, Chain: output, Exprs: out})
+		c.AddRule(&nftables.Rule{Table: table, Chain: output, Exprs: out, UserData: tag})
 	}
 	if err := c.Flush(); err != nil {
 		return fmt.Errorf("while installing the handoff NAT: %w", err)
 	}
 	return nil
+}
+
+// RemoveHandoffNAT removes t's rules from ns once its connection has closed.
+// The rules match on the tuple alone, so a new connection from the same actor
+// port to the same destination would be rewritten too, bypass conntrack, and
+// fail atunnel's SO_ORIGINAL_DST lookup.
+func RemoveHandoffNAT(ns netns.Handle, t HandoffTuple) error {
+	c, err := nftables.New(nftables.WithNetNSFd(int(ns)))
+	if err != nil {
+		return fmt.Errorf("while opening nftables in the gateway namespace: %w", err)
+	}
+	table := &nftables.Table{Family: nftables.TableFamilyIPv4, Name: handoffNATTable}
+	comment := handoffRuleComment(t)
+	for _, name := range []string{"prerouting", "output"} {
+		rules, err := c.GetRules(table, &nftables.Chain{Name: name, Table: table})
+		if err != nil {
+			return fmt.Errorf("while listing the handoff NAT rules: %w", err)
+		}
+		for _, rule := range rules {
+			if got, ok := userdata.GetString(rule.UserData, userdata.TypeComment); ok && got == comment {
+				if err := c.DelRule(rule); err != nil {
+					return fmt.Errorf("while removing a handoff NAT rule: %w", err)
+				}
+			}
+		}
+	}
+	if err := c.Flush(); err != nil {
+		return fmt.Errorf("while removing the handoff NAT rules: %w", err)
+	}
+	return nil
+}
+
+// handoffRuleComment names t's rules, as their nft comment.
+func handoffRuleComment(t HandoffTuple) string {
+	return fmt.Sprintf("actor port %d to %s via %d", t.ActorPort, t.Original, t.LocalPort)
 }
 
 const (

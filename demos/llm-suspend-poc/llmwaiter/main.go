@@ -31,6 +31,13 @@
 //	KEEPALIVE     1: keep one idle connection in the pool after a call, and
 //	              log when a call reuses it and when it closes; default: a
 //	              fresh connection per call
+//	WATCHDOG      >0: cancel a call when no response byte arrives for this
+//	              long, counted from the end of the request on the monotonic
+//	              clock, like an agent's stream idle timer (default 0, off)
+//	UPLOAD        1: POST a paced, chunked body instead of a GET, and check
+//	              the byte count and sha256 that slowserver's /upload returns
+//	UPLOAD_BYTES  body size for UPLOAD (default 262144)
+//	UPLOAD_RATE   body bytes per second for UPLOAD (default 4096)
 //
 // GET :8000/status returns the current or last call, and the whole round
 // when CONCURRENCY > 1, as JSON; GET :8000/healthz is the wakeup probe.
@@ -44,7 +51,9 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"log"
 	"math/rand/v2"
@@ -67,6 +76,13 @@ const (
 	maxVerifyBytes = 64 << 20
 	// With KEEPALIVE=1 the client never closes the idle connection first.
 	keepAliveIdleTimeout = 24 * time.Hour
+	// UPLOAD writes one body piece per tick, logs progress every
+	// uploadLogEvery bytes, and logs a gap between pieces over uploadStall.
+	// Short ticks make it likely that the actor writes between the freeze
+	// and the checkpoint, so bytes are in flight at the dump.
+	uploadTick     = 20 * time.Millisecond
+	uploadLogEvery = 16 << 10
+	uploadStall    = time.Second
 )
 
 func main() {
@@ -98,14 +114,24 @@ func main() {
 		log.Fatal(err)
 	}
 	keepAlive := os.Getenv("KEEPALIVE") == "1"
+	watchdogLimit, err := durationEnv("WATCHDOG", 0)
+	if err != nil {
+		log.Fatal(err)
+	}
+	upload, err := uploadConfigFromEnv()
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	if ballastMB > 0 {
 		fillBallast(ballastMB, log.Default())
 	}
 	w := newWaiter(target, tlsConfig, keepAlive, log.Default())
-	log.Printf("llmwaiter start target=%s startDelay=%s interval=%s concurrency=%d ballastMB=%d tlsInsecure=%t tlsCAFile=%q keepAlive=%t ATE_POC_HOLD_EGRESS=%q ATE_POC_WAKE=%q",
+	w.watchdog = watchdogLimit
+	w.upload = upload
+	log.Printf("llmwaiter start target=%s startDelay=%s interval=%s concurrency=%d ballastMB=%d tlsInsecure=%t tlsCAFile=%q keepAlive=%t watchdog=%s upload=%s ATE_POC_HOLD_EGRESS=%q ATE_POC_WAKE=%q",
 		target, startDelay, interval, concurrency, ballastMB, tlsConfig != nil && tlsConfig.InsecureSkipVerify,
-		os.Getenv("TLS_CA_FILE"), keepAlive, os.Getenv("ATE_POC_HOLD_EGRESS"), os.Getenv("ATE_POC_WAKE"))
+		os.Getenv("TLS_CA_FILE"), keepAlive, watchdogLimit, upload, os.Getenv("ATE_POC_HOLD_EGRESS"), os.Getenv("ATE_POC_WAKE"))
 
 	go w.heartbeat(heartbeatInterval)
 	go func() {
@@ -173,6 +199,35 @@ func tlsConfigFromEnv() (*tls.Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+// uploadConfig is UPLOAD mode: the size and pace of the request body.
+type uploadConfig struct {
+	bytes int64
+	rate  int64 // bytes per second
+}
+
+func (c *uploadConfig) String() string {
+	if c == nil {
+		return "off"
+	}
+	return fmt.Sprintf("%dB@%dB/s", c.bytes, c.rate)
+}
+
+// uploadConfigFromEnv returns nil unless UPLOAD=1.
+func uploadConfigFromEnv() (*uploadConfig, error) {
+	if os.Getenv("UPLOAD") != "1" {
+		return nil, nil
+	}
+	size, err := intEnv("UPLOAD_BYTES", 256<<10, 1)
+	if err != nil {
+		return nil, err
+	}
+	rate, err := intEnv("UPLOAD_RATE", 4096, 1)
+	if err != nil {
+		return nil, err
+	}
+	return &uploadConfig{bytes: int64(size), rate: int64(rate)}, nil
 }
 
 // ballast keeps the BALLAST_MB allocation alive for the life of the process.
@@ -291,6 +346,8 @@ type result struct {
 	Elapsed     string    `json:"elapsed,omitempty"`
 	MonoElapsed string    `json:"monoElapsed,omitempty"`
 	Error       string    `json:"error,omitempty"`
+	Uploaded    int64     `json:"uploaded,omitempty"`
+	Watchdog    string    `json:"watchdog,omitempty"`
 }
 
 type waiter struct {
@@ -298,6 +355,10 @@ type waiter struct {
 	url       string
 	keepAlive bool
 	log       *log.Logger
+	// watchdog > 0 cancels a call idle that long; upload non-nil POSTs a
+	// paced body. Both are set before the first call.
+	watchdog time.Duration
+	upload   *uploadConfig
 
 	heartbeats atomic.Int64
 
@@ -384,18 +445,43 @@ func (w *waiter) call(ctx context.Context) result {
 		now := time.Now()
 		return now.Round(0).Sub(start.Round(0)).Round(time.Millisecond), now.Sub(start).Round(time.Millisecond)
 	}
+	var dog *watchdog
+	if w.watchdog > 0 {
+		var cancel context.CancelCauseFunc
+		ctx, cancel = context.WithCancelCause(ctx)
+		defer cancel(nil)
+		dog = &watchdog{limit: w.watchdog, seq: seq, cancel: cancel, log: w.log}
+		go dog.run(ctx)
+	}
+	var upload *uploadBody
+	if w.upload != nil {
+		upload = newUploadBody(seq, *w.upload, w.log)
+		defer upload.Close()
+	}
 	finish := func(f func(*result)) result {
 		wall, mono := elapsed()
+		watchdogSummary := dog.finish()
 		var out result
 		w.update(seq, func(r *result) {
 			r.InFlight = false
 			r.End = time.Now().UTC()
 			r.Elapsed = wall.String()
 			r.MonoElapsed = mono.String()
+			r.Watchdog = watchdogSummary
+			if upload != nil {
+				r.Uploaded, _, _ = upload.result()
+			}
 			f(r)
 			out = *r
 		})
 		return out
+	}
+	fail := func(status int, total int64, err error) result {
+		// Unless net/http already reports the cancel cause.
+		if cause := dog.firedErr(); cause != nil && !errors.Is(err, errWatchdog) {
+			err = fmt.Errorf("%w: %w", cause, err)
+		}
+		return w.failed(finish, seq, status, total, err)
 	}
 
 	w.log.Printf("call start seq=%d url=%s", seq, w.url)
@@ -414,14 +500,21 @@ func (w *waiter) call(ctx context.Context) result {
 			w.log.Printf("call tls seq=%d version=%s cipher=%s peerCertSHA256=%s err=%v",
 				seq, tls.VersionName(cs.Version), tls.CipherSuiteName(cs.CipherSuite), peerCertSHA256(cs), err)
 		},
+		// The watchdog counts from the end of the request.
+		WroteRequest:         func(httptrace.WroteRequestInfo) { dog.touch() },
+		GotFirstResponseByte: dog.touch,
 	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, w.url, nil)
+	method, body := http.MethodGet, io.Reader(nil)
+	if upload != nil {
+		method, body = http.MethodPost, upload
+	}
+	req, err := http.NewRequestWithContext(ctx, method, w.url, body)
 	if err != nil {
-		return w.failed(finish, seq, 0, 0, err)
+		return fail(0, 0, err)
 	}
 	resp, err := w.client.Do(req)
 	if err != nil {
-		return w.failed(finish, seq, 0, 0, err)
+		return fail(0, 0, err)
 	}
 	defer resp.Body.Close()
 	wall, _ := elapsed()
@@ -435,6 +528,7 @@ func (w *waiter) call(ctx context.Context) result {
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			dog.touch()
 			total += int64(n)
 			h.Write(buf[:n])
 			if total <= maxVerifyBytes {
@@ -448,13 +542,17 @@ func (w *waiter) call(ctx context.Context) result {
 			break
 		}
 		if rerr != nil {
-			return w.failed(finish, seq, resp.StatusCode, total, rerr)
+			return fail(resp.StatusCode, total, rerr)
 		}
 	}
 
 	sum := hex.EncodeToString(h.Sum(nil))
 	verify := "skipped(body too large)"
-	if total <= maxVerifyBytes {
+	switch {
+	case total > maxVerifyBytes:
+	case upload != nil:
+		verify = verifyUpload(kept.Bytes(), upload)
+	default:
 		verify = verifyBody(kept.Bytes())
 	}
 	out := finish(func(r *result) {
@@ -519,6 +617,237 @@ func verifyBody(body []byte) string {
 		return "MISMATCH(stream sha256)"
 	}
 	return "ok"
+}
+
+// verifyUpload checks slowserver's /upload reply against what the body sent.
+func verifyUpload(reply []byte, upload *uploadBody) string {
+	var got struct {
+		Kind   string `json:"kind"`
+		Bytes  int64  `json:"bytes"`
+		SHA256 string `json:"sha256"`
+	}
+	line, _, _ := bytes.Cut(reply, []byte("\n"))
+	if json.Unmarshal(line, &got) != nil || got.Kind != "upload" {
+		return "unknown-format"
+	}
+	sent, sum, done := upload.result()
+	switch {
+	case !done:
+		return fmt.Sprintf("MISMATCH(upload unfinished sent=%d)", sent)
+	case got.Bytes != sent:
+		return fmt.Sprintf("MISMATCH(upload bytes got=%d want=%d)", got.Bytes, sent)
+	case got.SHA256 != sum:
+		return "MISMATCH(upload sha256)"
+	}
+	return "ok"
+}
+
+var errWatchdog = errors.New("watchdog fired")
+
+// watchdog cancels a call when no response byte arrives for limit, like an
+// agent's stream idle timer. Idle time is time.Since a time.Now reading, so
+// it follows the monotonic clock: if a restore leaves that clock without the
+// suspend, the suspend does not count.
+type watchdog struct {
+	limit  time.Duration
+	seq    int
+	cancel context.CancelCauseFunc
+	log    *log.Logger
+
+	mu    sync.Mutex
+	armed bool
+	last  time.Time // the end of the request or the last response byte
+	// The longest gaps between response bytes, monotonic and wall.
+	maxIdle, maxWallIdle time.Duration
+	fired                error
+	finished             bool
+}
+
+// touch marks the end of the request (which arms the watchdog) or a response
+// byte. A nil watchdog does nothing.
+func (d *watchdog) touch() {
+	if d == nil {
+		return
+	}
+	now := time.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.observeLocked(now)
+	d.armed, d.last = true, now
+}
+
+func (d *watchdog) observeLocked(now time.Time) {
+	if !d.armed {
+		return
+	}
+	d.maxIdle = max(d.maxIdle, now.Sub(d.last))
+	// Round(0) drops the monotonic reading: wall time, suspend included.
+	d.maxWallIdle = max(d.maxWallIdle, now.Round(0).Sub(d.last.Round(0)))
+}
+
+// run checks the idle time until ctx ends or the watchdog fires. Each check
+// reads the clock itself; a tick can be stale after a freeze.
+func (d *watchdog) run(ctx context.Context) {
+	t := time.NewTicker(min(time.Second, max(d.limit/10, time.Millisecond)))
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		d.mu.Lock()
+		if d.finished {
+			d.mu.Unlock()
+			return
+		}
+		if !d.armed {
+			d.mu.Unlock()
+			continue
+		}
+		idle := time.Since(d.last)
+		if idle < d.limit {
+			d.mu.Unlock()
+			continue
+		}
+		wallIdle := time.Now().Round(0).Sub(d.last.Round(0))
+		d.fired = fmt.Errorf("%w: no response byte for %s (limit %s)", errWatchdog, idle.Round(time.Millisecond), d.limit)
+		cause := d.fired
+		d.mu.Unlock()
+		d.log.Printf("watchdog fired idle=%s wallIdle=%s seq=%d limit=%s",
+			idle.Round(time.Millisecond), wallIdle.Round(time.Millisecond), d.seq, d.limit)
+		d.cancel(cause)
+		return
+	}
+}
+
+// firedErr returns the cause the watchdog cancelled the call with, or nil.
+func (d *watchdog) firedErr() error {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.fired
+}
+
+// finish logs "watchdog not fired" unless it fired, and returns a summary for
+// /status. A nil watchdog returns "".
+func (d *watchdog) finish() string {
+	if d == nil {
+		return ""
+	}
+	d.mu.Lock()
+	d.finished = true
+	d.observeLocked(time.Now())
+	fired, maxIdle, maxWallIdle := d.fired, d.maxIdle.Round(time.Millisecond), d.maxWallIdle.Round(time.Millisecond)
+	d.mu.Unlock()
+	if fired != nil {
+		return fired.Error()
+	}
+	d.log.Printf("watchdog not fired seq=%d maxIdle=%s maxWallIdle=%s limit=%s", d.seq, maxIdle, maxWallIdle, d.limit)
+	return fmt.Sprintf("not fired maxIdle=%s maxWallIdle=%s", maxIdle, maxWallIdle)
+}
+
+var errUploadClosed = errors.New("upload body closed")
+
+// uploadBody is a paced request body: a fixed pseudo-random byte stream,
+// written rate bytes per second in one piece per uploadTick. Ticks missed
+// while a write blocks or the sandbox is frozen are skipped, not made up.
+type uploadBody struct {
+	seq    int
+	config uploadConfig
+	log    *log.Logger
+	ticker *time.Ticker
+	closed chan struct{}
+	once   sync.Once
+
+	// Used by Read only; the transport reads from one goroutine.
+	start, lastPiece time.Time
+	ticks, written   int64
+	rng              *rand.ChaCha8
+	hash             hash.Hash
+
+	mu   sync.Mutex
+	sent int64
+	sum  string // set once the whole body is written
+}
+
+func newUploadBody(seq int, config uploadConfig, logger *log.Logger) *uploadBody {
+	return &uploadBody{
+		seq:    seq,
+		config: config,
+		log:    logger,
+		ticker: time.NewTicker(uploadTick),
+		closed: make(chan struct{}),
+		rng:    rand.NewChaCha8([32]byte{'u', 'p', 'l', 'o', 'a', 'd'}),
+		hash:   sha256.New(),
+	}
+}
+
+func (b *uploadBody) Read(p []byte) (int, error) {
+	if b.written >= b.config.bytes {
+		return 0, io.EOF
+	}
+	if b.start.IsZero() {
+		b.start = time.Now()
+		b.lastPiece = b.start
+	}
+	var n int64
+	for n <= 0 {
+		select {
+		case <-b.ticker.C:
+		case <-b.closed:
+			return 0, errUploadClosed
+		}
+		b.ticks++
+		allowed := b.ticks * b.config.rate / int64(time.Second/uploadTick)
+		n = min(int64(len(p)), allowed-b.written, b.config.bytes-b.written)
+	}
+	now := time.Now()
+	// A long gap is the previous write blocking, or a freeze.
+	if wallGap := now.Round(0).Sub(b.lastPiece.Round(0)); wallGap > uploadStall {
+		b.log.Printf("upload stalled seq=%d sent=%d wallGap=%s monoGap=%s",
+			b.seq, b.written, wallGap.Round(time.Millisecond), now.Sub(b.lastPiece).Round(time.Millisecond))
+	}
+	b.lastPiece = now
+
+	_, _ = b.rng.Read(p[:n]) // never fails
+	b.hash.Write(p[:n])
+	before := b.written
+	b.written += n
+	var sum string
+	if b.written == b.config.bytes {
+		sum = hex.EncodeToString(b.hash.Sum(nil))
+	}
+	b.mu.Lock()
+	b.sent, b.sum = b.written, sum
+	b.mu.Unlock()
+
+	after := now.Round(0).Sub(b.start.Round(0)).Round(time.Millisecond)
+	if sum != "" {
+		b.log.Printf("upload body done seq=%d bytes=%d sha256=%s after=%s", b.seq, b.written, sum, after)
+	} else if b.written/uploadLogEvery > before/uploadLogEvery {
+		b.log.Printf("upload progress seq=%d sent=%d total=%d after=%s", b.seq, b.written, b.config.bytes, after)
+	}
+	return int(n), nil
+}
+
+// Close stops the body; a blocked Read returns errUploadClosed.
+func (b *uploadBody) Close() error {
+	b.once.Do(func() {
+		b.ticker.Stop()
+		close(b.closed)
+	})
+	return nil
+}
+
+// result returns the bytes written so far, their sha256 once the body is
+// complete, and whether it is.
+func (b *uploadBody) result() (sent int64, sum string, done bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sent, b.sum, b.sum != ""
 }
 
 func (w *waiter) statusHandler() http.Handler {

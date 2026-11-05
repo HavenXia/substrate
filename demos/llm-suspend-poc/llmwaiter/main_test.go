@@ -27,6 +27,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -340,5 +341,121 @@ func TestFillBallast(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "ballast mb=2 bytes=2097152 fill=random took=") {
 		t.Errorf("no ballast line:\n%s", logs)
+	}
+}
+
+// A server that sends nothing for longer than WATCHDOG gets the call
+// cancelled, as an agent's stream idle timer would.
+func TestWatchdogFiresWhenNoResponseByteArrives(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	}))
+	defer srv.Close()
+
+	w, logs := testWaiter(srv.URL)
+	w.watchdog = 200 * time.Millisecond
+	start := time.Now()
+	got := w.call(context.Background())
+
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("call took %s, want the watchdog to end it after about 200ms", elapsed)
+	}
+	if strings.Count(got.Error, "watchdog fired: no response byte for ") != 1 || !strings.HasPrefix(got.Watchdog, "watchdog fired") {
+		t.Errorf("result %+v, want a watchdog error", got)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "watchdog fired idle=") || !strings.Contains(out, "call error seq=1") || strings.Contains(out, "watchdog not fired") {
+		t.Errorf("want one watchdog fired line and a call error:\n%s", out)
+	}
+}
+
+// Bytes arriving more often than WATCHDOG keep the call alive, even when the
+// whole response takes longer than WATCHDOG.
+func TestWatchdogNotFiredWhileBytesFlow(t *testing.T) {
+	body := slowBody(bytes.Repeat([]byte("x"), 600), "")
+	const pieces = 6
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		step := len(body) / pieces
+		for i := range pieces {
+			end := (i + 1) * step
+			if i == pieces-1 {
+				end = len(body)
+			}
+			w.Write(body[i*step : end])
+			http.NewResponseController(w).Flush()
+			time.Sleep(100 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+
+	w, logs := testWaiter(srv.URL)
+	w.watchdog = 300 * time.Millisecond
+	got := w.call(context.Background())
+
+	if got.Verify != "ok" || !strings.HasPrefix(got.Watchdog, "not fired maxIdle=") {
+		t.Errorf("result %+v, want verify ok and the watchdog not fired", got)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "watchdog not fired seq=1 maxIdle=") || strings.Contains(out, "watchdog fired") {
+		t.Errorf("want a watchdog not fired line only:\n%s", out)
+	}
+}
+
+// UPLOAD sends a chunked body at UPLOAD_RATE, in pieces, and checks the
+// count and sha256 the server reports.
+func TestUploadPacesChunkedBodyAndVerifiesReply(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		reportLess int64
+		wantVerify string
+	}{
+		{name: "ok", wantVerify: "ok"},
+		{name: "short", reportLess: 1, wantVerify: "MISMATCH(upload bytes got=2047 want=2048)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads int
+			var chunked bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				chunked = r.Method == http.MethodPost && slices.Equal(r.TransferEncoding, []string{"chunked"})
+				h := sha256.New()
+				var total int64
+				buf := make([]byte, 32<<10)
+				for {
+					n, err := r.Body.Read(buf)
+					if n > 0 {
+						reads++
+						total += int64(n)
+						h.Write(buf[:n])
+					}
+					if err != nil {
+						break
+					}
+				}
+				fmt.Fprintf(w, `{"kind":"upload","bytes":%d,"sha256":%q}`+"\n", total-tc.reportLess, hex.EncodeToString(h.Sum(nil)))
+			}))
+			defer srv.Close()
+
+			w, logs := testWaiter(srv.URL)
+			w.upload = &uploadConfig{bytes: 2048, rate: 4096}
+			start := time.Now()
+			got := w.call(context.Background())
+
+			if got.Verify != tc.wantVerify || got.Uploaded != 2048 {
+				t.Errorf("result %+v, want verify %s and 2048 bytes uploaded", got, tc.wantVerify)
+			}
+			if elapsed := time.Since(start); elapsed < 400*time.Millisecond {
+				t.Errorf("2048 bytes at 4096 B/s took %s, want about 500ms", elapsed)
+			}
+			if !chunked || reads < 3 {
+				t.Errorf("server saw chunked=%t in %d reads, want a chunked POST in several pieces", chunked, reads)
+			}
+			if !strings.Contains(logs.String(), "upload body done seq=1 bytes=2048 sha256=") {
+				t.Errorf("no upload body done line:\n%s", logs)
+			}
+		})
 	}
 }

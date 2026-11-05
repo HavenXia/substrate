@@ -15,8 +15,10 @@ Pieces in this directory:
   with one JSON line (server timestamps, payload size and sha256) followed by B
   payload bytes (default 64 KiB). `GET /stream?sec=N&every=K` sends a JSON line
   every K seconds for N seconds, then a summary line with the sha256 of all
-  lines before it. `POST /v1/messages` is a fake Anthropic Messages API (see
-  below). `GET /healthz` is the readiness probe. It serves HTTP on 8080 and
+  lines before it. `POST /upload?sec=N` reads the request body as it arrives,
+  waits N seconds after it ends (default 0), and replies with one JSON line:
+  the byte count and sha256 of the body. `POST /v1/messages` is a fake
+  Anthropic Messages API (see below). `GET /healthz` is the readiness probe. It serves HTTP on 8080 and
   HTTPS on 8443. The HTTPS certificate is self-signed, generated at startup,
   and logged as `certSHA256=`. Every request except `/healthz` logs a start
   and a done line. With `IDLE_TIMEOUT` set (for example `20s`), it closes
@@ -31,9 +33,16 @@ Pieces in this directory:
   `KEEPALIVE=1` keeps one idle connection in the client pool after a call,
   instead of a fresh connection per call. It then logs `pool conn reused` when
   a call reuses it, and `pool conn closed ... by=peer` (or `by=client`) when
-  it ends. It has no timeout. It logs every chunk it receives and a heartbeat
-  every 2 s. At the end it checks the body against the sha256 the server put
-  in it (`verify=ok`). `GET :8000/status` returns the last call as JSON, and the
+  it ends. `WATCHDOG=60s` cancels a call when no response byte arrives for
+  60 s, counted from the end of the request on the monotonic clock. It logs
+  `watchdog fired idle=...` when it fires, otherwise
+  `watchdog not fired maxIdle=... maxWallIdle=...` at the end of the call.
+  `UPLOAD=1` makes the call a POST with a chunked body of `UPLOAD_BYTES`
+  (default 256 KiB), written at `UPLOAD_RATE` bytes/s (default 4096) in one
+  piece every 20 ms. It then checks the byte count and sha256 in the
+  `/upload` reply. Without `WATCHDOG` it has no timeout. It logs every chunk
+  it receives and a heartbeat every 2 s. At the end it checks the body
+  against the sha256 the server put in it (`verify=ok`). `GET :8000/status` returns the last call as JSON, and the
   whole round when `CONCURRENCY` is more than 1.
 - `sdkclient/`: a second actor, in Python. It makes one
   `client.messages.stream(...)` call with the official `anthropic` SDK (version
@@ -77,9 +86,12 @@ Pieces in this directory:
 | `microvm-sdk-plain` | `poc-microvm-sdk-plain` | as `sdk-plain` | counter-microvm (512Mi) | micro-VM P1 |
 | `microvm-sdk-plain-response-end` | `poc-microvm-sdk-plain-response-end` | as `sdk-plain-response-end` | counter-microvm (512Mi) | micro-VM P2 |
 | `microvm-idle-keepalive` | `poc-microvm-idle-keepalive` | as `idle-keepalive` | counter-microvm (512Mi) | micro-VM N |
+| `watchdog` | `poc-watchdog` | llmwaiter `WATCHDOG=60s`, `GET /slow?sec=SEC` | counter | S1 |
+| `upload` | `poc-upload` | llmwaiter `UPLOAD=1`, `POST /upload?sec=SEC` | counter | S2 |
+| `microvm-watchdog`, `microvm-upload` | `poc-microvm-...` | as `watchdog`, `upload` | counter-microvm (512Mi) | micro-VM S1, S2 |
 
-`SEC` defaults to 60, `EVERY` and `PING_EVERY` to 5. Set them in the
-environment of `poc.sh create`.
+`SEC` defaults to 60 (150 for the watchdog kinds, 0 for the upload kinds),
+`EVERY` and `PING_EVERY` to 5. Set them in the environment of `poc.sh create`.
 
 ### The fake Messages API
 
@@ -143,14 +155,17 @@ $P create          # atespace poc, templates, actors poc-slow, poc-stream, poc-c
 $P create extra    # poc-https, poc-concurrent, poc-ballast256, poc-sdk
 $P create wake     # poc-idle-keepalive, poc-sdk-plain, poc-sdk-plain-response-end,
                    # poc-stream-response-end, poc-slow-response-end
+$P create watchdog upload   # poc-watchdog, poc-upload (scenarios S1 and S2)
 ```
 
 `create` gives the templates a fresh version suffix. It deletes and recreates
 the actors of the kinds it is given, each with an egress policy that allows
-HTTP to any host on any port. It resumes nothing. The actors call the
-Service's cluster IP; set `TARGET_HOST` to use another host. The
-`idle-keepalive` and `sdk-plain*` kinds call the Services by DNS name instead,
-so `TARGET_HOST` does not apply to them.
+HTTP to any host on any port and TLS to any host on 443. It resumes nothing.
+The actors call the slow Service by its DNS name; set `TARGET_HOST` to use
+another host. Use a name, not an IP: the holder dials the host that the
+request's Host header or the TLS SNI names, if the policy allows it, and
+refuses an IP. The `idle-keepalive` and `sdk-plain*` kinds always call the
+Services by DNS name, so `TARGET_HOST` does not apply to them.
 
 `SEC=120 $P create slow` makes the call last 120 s without editing a template.
 `$P render <kind>` prints the template that `create` would send.
@@ -359,8 +374,8 @@ What to check:
   (`kubectl --context kind-kind -n poc-target logs deploy/slow | grep certSHA256`).
   Nothing between the two ends terminated TLS.
 - `verify=ok` after the suspend.
-- The holder admits the connection by port only (443 here), as it does for
-  HTTP.
+- The holder dials the name in the ClientHello's SNI, which the policy's
+  `tlsPassthrough` rule allows on 443. It does not terminate TLS.
 
 ## Scenario F: three calls at once
 
@@ -411,7 +426,7 @@ $P suspend poc-sdk
 ```
 
 slowserver sends a `ping` event every 5 s while it thinks. The `sdk` kind calls
-the cluster IP over plain HTTP (port 80), so the holder can read the SSE
+slowserver over plain HTTP (port 80), so the holder can read the SSE
 stream. Each ping logs `wake=false reason=housekeeping`, and the actor stays
 suspended until the first text delta (`wake=true reason=data`), as in scenario
 P1.
@@ -937,6 +952,174 @@ Expect the results of A-D. Differences:
 - `poc-microvm-sdk` runs scenario G on micro-VM. For the wake scenarios,
   `$P create` with `microvm-sdk-plain`, `microvm-sdk-plain-response-end` or
   `microvm-idle-keepalive` makes the micro-VM actor for P1, P2 or N.
+
+## Scenario S1: a client watchdog across a long suspend
+
+Agents guard a long streaming call with an idle timer: when nothing arrives
+for a few minutes, they abort the call. The watchdog kinds model this with
+`WATCHDOG=60s` on a `GET /slow?sec=150`. llmwaiter measures the idle time
+with `time.Since`, which reads the monotonic clock. So the watchdog fires
+during a suspend only if the restored monotonic clock counts the suspend.
+
+gVisor:
+
+```bash
+$P create watchdog         # SEC defaults to 150 for this kind
+$P resume poc-watchdog
+# right after "call start"; after 60 s the watchdog fires before the suspend:
+$P suspend poc-watchdog
+# do nothing; the holder resumes the actor about 150 s after "call start"
+```
+
+micro-VM, with the environment from the micro-VM section above:
+
+```bash
+$P create microvm-watchdog
+$P resume poc-microvm-watchdog
+# right after "call start":
+$P suspend poc-microvm-watchdog
+```
+
+Expected on gVisor: the restored monotonic clock leaves the suspend out (a
+20-minute suspend in scenario L kept `monoGap=2s`). The watchdog sees a few
+seconds of idle time and does not fire. The call ends as in scenario A:
+
+```
+... llmwaiter start target=http://10.96.137.20/slow?sec=150 ... watchdog=1m0s upload=off ATE_POC_HOLD_EGRESS="1" ATE_POC_WAKE=""
+... call start seq=1 url=http://10.96.137.20/slow?sec=150
+... call conn seq=1 local=<actor-ip>:51234 remote=10.96.137.20:80
+                                  <- suspended here
+... heartbeat n=4 wallGap=2m24.6s monoGap=2s GAP
+... call headers seq=1 status=200 contentLength=65732 after=2m30.1s
+...
+... watchdog not fired seq=1 maxIdle=5.7s maxWallIdle=2m30.1s limit=1m0s
+... call done seq=1 status=200 bytes=65732 sha256=... elapsed=2m30.1s monoElapsed=5.8s verify=ok
+```
+
+Expected on micro-VM: the guest clock moves forward by the suspend (`monoGap`
+equals `wallGap`). At resume the watchdog sees more than 60 s of idle time
+and fires, just before the held response reaches the actor. The call fails:
+
+```
+                                  <- suspended here
+... watchdog fired idle=2m30.2s wallIdle=2m30.2s seq=1 limit=1m0s
+... heartbeat n=4 wallGap=2m25.4s monoGap=2m25.4s GAP
+... call error seq=1 status=0 bytes=0 elapsed=2m30.2s monoElapsed=2m30.2s err=Get "http://10.96.137.20/slow?sec=150": watchdog fired: no response byte for 2m30.2s (limit 1m0s)
+```
+
+What to check:
+
+- The watchdog line: `not fired` on gVisor, `fired` on micro-VM.
+  `maxWallIdle` is the real time without a response byte; `maxIdle` is what
+  the restored monotonic clock reports.
+- slowserver logs one `req start`, and `req done ... status=200` about 150 s
+  later on both runtimes. The holder has the response in both cases and logs
+  one `actor resumed`. On micro-VM the actor gives up on it at resume.
+- If `watchdog fired` appears before the suspend, the suspend came more than
+  60 s after `call start`. Run `$P create watchdog` again.
+
+On micro-VM, an agent with a watchdog of a few minutes fails the same way
+after any suspend longer than its watchdog.
+
+## Scenario S2: an upload during suspend and restore
+
+The other scenarios suspend an actor that only reads. Here the actor writes
+while it is suspended and restored. The upload kinds POST a 256 KiB chunked
+body to `/upload`, about 80 bytes every 20 ms (4096 bytes/s, 64 s in all).
+This covers two cases:
+
+- Bytes in flight at the dump. The worker freezes the connection a moment
+  before the sandbox pauses. What the actor writes in between lands in the
+  frozen socket's receive queue and travels in the snapshot, as `recvQueue`
+  in the worker's `dumped connection` line.
+- Writes during the restore. On gVisor the worker drops the actor's packets
+  from the start of `runsc restore` until it logs `unlocked connections`, so
+  gVisor's TCP stack must resend what the actor wrote in that window. On
+  micro-VM the worker restores the socket before the guest runs, and drops
+  nothing.
+
+```bash
+$P create upload           # SEC defaults to 0 for this kind: the reply comes when the body ends
+$P resume poc-upload
+# after one or two "upload progress" lines:
+$P suspend poc-upload
+$P state poc-upload        # stays SUSPENDED
+# wait about 30 s
+$P resume poc-upload
+```
+
+The resume is by hand. slowserver sends nothing until the body ends, so the
+holder has nothing to wake the actor for. On micro-VM use `microvm-upload` and
+`poc-microvm-upload`.
+
+llmwaiter (gVisor):
+
+```
+... llmwaiter start target=http://10.96.137.20/upload?sec=0 ... watchdog=0s upload=262144B@4096B/s ATE_POC_HOLD_EGRESS="1" ATE_POC_WAKE=""
+... call start seq=1 url=http://10.96.137.20/upload?sec=0
+... call conn seq=1 local=<actor-ip>:51234 remote=10.96.137.20:80
+... upload progress seq=1 sent=16384 total=262144 after=4s
+... upload progress seq=1 sent=32768 total=262144 after=8s
+                                  <- suspended here
+... upload stalled seq=1 sent=40632 wallGap=31.6s monoGap=104ms      <- the manual resume; on micro-VM monoGap equals wallGap
+... heartbeat n=9 wallGap=31.7s monoGap=2s GAP
+... upload progress seq=1 sent=49152 total=262144 after=41.7s
+...
+... upload body done seq=1 bytes=262144 sha256=3f5a... after=1m35.6s
+... call headers seq=1 status=200 contentLength=239 after=1m35.6s
+... chunk seq=1 n=239 total=239 after=1m35.6s
+... call done seq=1 status=200 bytes=239 sha256=... elapsed=1m35.6s monoElapsed=1m4.1s verify=ok
+```
+
+`bytes` in `call done` is the size of the reply. `verify=ok` means the byte
+count and sha256 that slowserver computed over the body equal what llmwaiter
+wrote: nothing was lost, repeated or reordered across the suspend.
+
+slowserver. The remote address is the holder:
+
+```
+... req start id=9 remote=10.244.0.30:40312 POST /upload?sec=0
+... upload id=9 read=32768 after=8s
+                                  <- the actor is suspended; the read waits
+... upload id=9 bytes resumed after gap=31.7s read=40467
+... upload id=9 read=65536 after=47.6s
+...
+... upload id=9 body done bytes=262144 sha256=3f5a... after=1m35.6s
+... req done id=9 status=200 bytes=239 elapsed=1m35.6s
+```
+
+Worker (`egress-handoff` lines, JSON shortened):
+
+```
+egress-handoff: frozen connection     connID=6d1f... upSent=43233 downWritten=0
+egress-handoff: dumped connection     connID=6d1f... upSent=43233 downWritten=0 sendQueue=0 unsent=0 recvQueue=88    <- one 82-byte piece and its chunk framing
+                                  <- the manual resume
+egress-handoff: restored connection   connID=6d1f... upSent=43233 downWritten=0 sendQueue=0 unsentTail=0 recvQueue=88
+egress-handoff: unlocked connections                     <- gVisor only
+egress-handoff: kicked connection     connID=6d1f...
+egress-handoff: adopted connections   conns=1
+```
+
+What to check:
+
+- `verify=ok`, one `req start`, `body done bytes=262144`, and no read error
+  in slowserver's `req done` line.
+- `dumped connection ... recvQueue=N` with N above 0: bytes were in flight at
+  the dump. The worker and holder count bytes on the wire, with the request
+  head and chunk framing; llmwaiter and slowserver count body bytes. A write
+  every 20 ms makes N above 0 likely but not certain; if it is 0, run the
+  scenario again.
+- The holder's `connection parked` line shows `upRecv` equal to the worker's
+  `upSent`, with no `park up offset mismatch` warning.
+- gVisor: a second `bytes resumed after gap=` line right after the first
+  shows the actor's TCP stack waiting to resend writes dropped during the
+  restore. slowserver logs any gap over 250 ms.
+
+slowserver reads the body as it arrives. A server that stopped reading would
+back the body up into the holder, whose park waits up to 5 s for every byte
+atunnel sent; this scenario does not test that. `SEC=60 $P create upload`
+makes slowserver wait 60 s after the body ends before it replies. A second
+suspend in that wait is woken by the holder, as in scenario A.
 
 ## Where else to look
 

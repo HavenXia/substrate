@@ -14,12 +14,14 @@
 
 // Command slowserver is the egress target of the suspend-on-egress POC. It
 // answers like a slow LLM API: /slow holds the request for a while and then
-// returns a verifiable body, /stream sends a line every few seconds, and
-// POST /v1/messages is a fake Anthropic Messages API (see messages.go).
+// returns a verifiable body, /stream sends a line every few seconds, POST
+// /upload reads a request body and reports what it got, and POST
+// /v1/messages is a fake Anthropic Messages API (see messages.go).
 //
 // /slow body: one JSON line (kind "slow", server timestamps, payload size and
 // sha256), then the payload itself. /stream body: JSON lines, the last of
-// which (kind "summary") carries the sha256 of every line before it.
+// which (kind "summary") carries the sha256 of every line before it. /upload
+// reply: one JSON line (kind "upload", byte count and sha256 of the body).
 //
 // The same handlers are served over HTTP on --listen and over HTTPS on
 // --listen-tls, with a self-signed certificate generated at startup.
@@ -51,7 +53,14 @@ import (
 	"time"
 )
 
-const maxPayload = 64 << 20
+const (
+	maxPayload = 64 << 20
+	// /upload logs progress every uploadLogEvery bytes, and a gap between
+	// reads longer than uploadGap: llmwaiter writes every 20 ms, so a longer
+	// gap is a suspend or a retransmit wait.
+	uploadLogEvery = 32 << 10
+	uploadGap      = 250 * time.Millisecond
+)
 
 var requestSeq atomic.Int64
 
@@ -145,6 +154,7 @@ func newMux() http.Handler {
 	})
 	mux.Handle("GET /slow", logged(handleSlow))
 	mux.Handle("GET /stream", logged(handleStream))
+	mux.Handle("POST /upload", logged(handleUpload))
 	mux.Handle("POST /v1/messages", logged(handleMessages))
 	return mux
 }
@@ -324,6 +334,82 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := write(streamLine{Kind: "summary", Lines: lines, SHA256: hex.EncodeToString(h.Sum(nil))}); err != nil {
 		info.err = "write summary: " + err.Error()
+	}
+}
+
+// uploadReply is the body of a POST /upload reply.
+type uploadReply struct {
+	Kind    string    `json:"kind"`
+	ID      int64     `json:"id"`
+	Sec     float64   `json:"sec"`
+	Bytes   int64     `json:"bytes"`
+	SHA256  string    `json:"sha256"`
+	Start   time.Time `json:"start"`
+	BodyEnd time.Time `json:"bodyEnd"`
+	End     time.Time `json:"end"`
+}
+
+// handleUpload reads the request body as it arrives, then waits sec seconds
+// (default 0) and replies with the byte count and sha256 of the body. It
+// reads without pause: a stalled reader would back the body up into the
+// egress holder, whose park waits for every byte atunnel sent.
+func handleUpload(w http.ResponseWriter, r *http.Request) {
+	info := infoFrom(r.Context())
+	sec, err := floatParam(r, "sec", 0)
+	if err != nil {
+		badRequest(w, info, err)
+		return
+	}
+
+	start := time.Now()
+	body := http.MaxBytesReader(w, r.Body, maxPayload)
+	h := sha256.New()
+	var total int64
+	lastRead := start
+	buf := make([]byte, 32<<10)
+	for {
+		n, rerr := body.Read(buf)
+		if n > 0 {
+			now := time.Now()
+			if gap := now.Sub(lastRead); gap > uploadGap {
+				log.Printf("upload id=%d bytes resumed after gap=%s read=%d", info.id, gap.Round(time.Millisecond), total)
+			}
+			lastRead = now
+			h.Write(buf[:n])
+			before := total
+			total += int64(n)
+			if total/uploadLogEvery > before/uploadLogEvery {
+				log.Printf("upload id=%d read=%d after=%s", info.id, total, now.Sub(start).Round(time.Millisecond))
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			info.err = fmt.Sprintf("read after %d bytes, %s: %v", total, time.Since(start).Round(time.Millisecond), rerr)
+			if _, ok := errors.AsType[*http.MaxBytesError](rerr); ok {
+				http.Error(w, rerr.Error(), http.StatusRequestEntityTooLarge)
+			}
+			return
+		}
+	}
+	bodyEnd := time.Now()
+	sum := hex.EncodeToString(h.Sum(nil))
+	log.Printf("upload id=%d body done bytes=%d sha256=%s after=%s", info.id, total, sum, bodyEnd.Sub(start).Round(time.Millisecond))
+
+	if err := sleepCtx(r.Context(), seconds(sec)); err != nil {
+		info.err = fmt.Sprintf("client went away after %s while waiting: %v", time.Since(start).Round(time.Millisecond), err)
+		return
+	}
+	reply, _ := json.Marshal(uploadReply{
+		Kind: "upload", ID: info.id, Sec: sec, Bytes: total, SHA256: sum,
+		Start: start.UTC(), BodyEnd: bodyEnd.UTC(), End: time.Now().UTC(),
+	})
+	reply = append(reply, '\n')
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(reply)))
+	if _, err := w.Write(reply); err != nil {
+		info.err = "write: " + err.Error()
 	}
 }
 

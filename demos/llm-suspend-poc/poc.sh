@@ -39,6 +39,8 @@
 #                           microvm-sdk-plain
 #                           microvm-sdk-plain-response-end
 #                           microvm-idle-keepalive
+#                           watchdog upload microvm-watchdog
+#                           microvm-upload (scenarios S1 and S2)
 #   render <kind>         print the template create would use for kind
 #   state <actor>         state, worker pod, node, uid, template
 #   logs <actor> [flags]  kubectl ate logs actor (default flags: -f)
@@ -58,13 +60,15 @@
 #   PLATFORM      image platform (default $KO_DEFAULTPLATFORMS, else linux/arm64)
 #   DOCKER_HOST   passed through to docker buildx as it is
 #   SEC           call length in seconds for create and render (default 60):
-#                 /slow?sec=, /stream?sec=, the SDK's think time
+#                 /slow?sec=, /stream?sec=, the SDK's think time; for the
+#                 watchdog kinds /slow?sec= (default 150), for the upload
+#                 kinds /upload's wait after the body (default 0)
 #   EVERY         /stream line interval (default 5)
 #   PING_EVERY    SSE ping interval for the sdk kinds (default 5; 0 = none)
 #   IDLE_TIMEOUT  slow-idle's keep-alive idle timeout for deploy-server
 #                 (default 20s)
 #   ATESPACE      default poc
-#   TARGET_HOST   default: the slow Service's cluster IP
+#   TARGET_HOST   default: the slow Service's DNS name
 #   VERSION       template name suffix (default MMDD-HHMMSS)
 #   WORKER_IMAGE  worker image for deploy-big-pool (default: the counter pool's)
 #   KO            default ~/go/bin/ko
@@ -83,6 +87,8 @@ CTX=${CONTEXT:-${KUBECTL_CONTEXT:-kind-kind}}
 REGISTRY=${REGISTRY:-${KO_DOCKER_REPO:-localhost:5001}}
 PLATFORM=${PLATFORM:-${KO_DEFAULTPLATFORMS:-linux/arm64}}
 ATESPACE=${ATESPACE:-poc}
+# SEC as the caller set it, for the per-kind defaults in kind_sec.
+SEC_SET=${SEC:-}
 SEC=${SEC:-60}
 EVERY=${EVERY:-5}
 PING_EVERY=${PING_EVERY:-5}
@@ -105,8 +111,10 @@ EXTRA_KINDS="https concurrent ballast256 sdk"
 WAKE_KINDS="idle-keepalive sdk-plain sdk-plain-response-end stream-response-end slow-response-end"
 MICROVM_KINDS="microvm-slow microvm-stream microvm-control microvm-sdk"
 
+# The holder relays TLS only under a TLS rule for the SNI and port.
 ALLOW_ALL_HTTP='rules:
-- http: {hostnames: ["*"], ports: {all: {}}}'
+- http: {hostnames: ["*"], ports: {all: {}}}
+- tlsPassthrough: {hostnames: ["*"], ports: {numbers: [443]}}'
 
 die() { echo "poc.sh: $*" >&2; exit 1; }
 
@@ -281,8 +289,10 @@ target_host() {
     echo "$TARGET_HOST"
     return 0
   fi
-  k -n "$TARGET_NS" get svc "$TARGET_SVC" -o jsonpath='{.spec.clusterIP}' ||
+  # A name, not the cluster IP: the holder refuses a request whose Host is an IP.
+  k -n "$TARGET_NS" get svc "$TARGET_SVC" -o name >/dev/null ||
     die "no Service $TARGET_NS/$TARGET_SVC; run: $0 deploy-server"
+  echo "$TARGET_SVC.$TARGET_NS.svc.cluster.local"
 }
 
 check_seconds() { [[ "$2" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "$1=$2: want a number of seconds"; }
@@ -303,6 +313,16 @@ check_kinds() {
   check_seconds PING_EVERY "$PING_EVERY"
 }
 
+# kind_sec <kind>: SEC for kind. The watchdog kinds wait 150 s by default, so
+# a suspend can outlast their 60 s watchdog; the upload kinds reply at once.
+kind_sec() {
+  case "$1" in
+    *watchdog) echo "${SEC_SET:-150}" ;;
+    *upload) echo "${SEC_SET:-0}" ;;
+    *) echo "$SEC" ;;
+  esac
+}
+
 # render_kind <kind> <version> <host>: the rendered template on stdout.
 render_kind() {
   local kind=$1 version=$2 host=$3 file image
@@ -318,7 +338,7 @@ render_kind() {
       ;;
   esac
   render "$file" ATESPACE="$ATESPACE" VERSION="$version" IMAGE="$image" TARGET_HOST="$host" \
-    SEC="$SEC" EVERY="$EVERY" PING_EVERY="$PING_EVERY"
+    SEC="$(kind_sec "$kind")" EVERY="$EVERY" PING_EVERY="$PING_EVERY"
 }
 
 cmd_render() {
@@ -359,9 +379,9 @@ cmd_create() {
     kate create actor "$actor" -a "$ATESPACE" --template "$template" >/dev/null
     printf '%s\n' "$ALLOW_ALL_HTTP" | kate create egress-policy "$actor" -a "$ATESPACE" -f - >/dev/null
     rm -f "${STATE_DIR:?}/${actor:?}.lastworker"
-    echo "actor $ATESPACE/$actor  template $template  ($file)"
+    echo "actor $ATESPACE/$actor  template $template  SEC=$(kind_sec "$kind")  ($file)"
   done
-  echo "target: $host (http 80, https 443)  SEC=$SEC EVERY=$EVERY PING_EVERY=$PING_EVERY"
+  echo "target: $host (http 80, https 443)  EVERY=$EVERY PING_EVERY=$PING_EVERY"
   echo "nothing is resumed yet; see README.md for the scenarios"
 }
 

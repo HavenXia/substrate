@@ -18,13 +18,18 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/netip"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/google/nftables"
+
 	"go.ate.dev/substrate/internal/ateworker/actornet"
+	"go.ate.dev/substrate/internal/netns"
 	"go.ate.dev/substrate/internal/roottest"
+	"go.ate.dev/substrate/internal/tcprepair"
 )
 
 func TestHandoffTuple(t *testing.T) {
@@ -266,4 +271,152 @@ func TestAbortClosesConnections(t *testing.T) {
 	if _, err := io.ReadAll(upstream); err != nil && !errors.Is(err, syscall.ECONNRESET) {
 		t.Fatalf("upstream after the drop: %v, want it closed", err)
 	}
+}
+
+// Closing a restored connection removes its NAT rules, so a new connection
+// from the same actor port to the same destination goes through REDIRECT
+// again and atunnel finds its original destination.
+func TestClosedConnectionReleasesNAT(t *testing.T) {
+	roottest.Require(t, "creates network namespaces and uses TCP_REPAIR")
+	ctx := context.Background()
+	env := newTestEnv(t)
+	w := env.startWorker(t, true)
+	w.activate(t)
+	actor := dialFrom(t, w.session.Network.RuntimeNetNS)
+	upstream := env.acceptUpstream(t)
+	writeAll(t, upstream, []byte("hello"))
+	readExactly(t, actor, 5, "hello")
+	dir, actorState := suspend(t, w, actor)
+
+	w = env.startWorker(t, true)
+	w.activate(t)
+	restored := Restore(ctx, testUID, w.gatewayNS(), dir)
+	if restored == nil || len(restored.conns) != 1 {
+		t.Fatalf("Restore returned %+v; want one connection", restored)
+	}
+	actor = restoreActor(t, w.session.Network.RuntimeNetNS, actorState)
+	restored.Adopt(ctx, w.proxy)
+	writeAll(t, upstream, []byte("again"))
+	readExactly(t, actor, 5, "again")
+	if n := natRuleCount(t, w.gatewayNS()); n != 2 {
+		t.Fatalf("%d handoff NAT rules while the connection is open, want 2", n)
+	}
+
+	// A reset leaves no TIME_WAIT on the actor port; the upstream's close
+	// then ends atunnel's copy.
+	actorPort := tcpAddrPort(actor.LocalAddr()).Port()
+	_ = actor.SetLinger(0)
+	_ = actor.Close()
+	_ = upstream.Close()
+	waitUntil(t, "the NAT rules to go", func() bool { return natRuleCount(t, w.gatewayNS()) == 0 })
+
+	second := dialFromPort(t, w.session.Network.RuntimeNetNS, actorPort)
+	writeAll(t, second, []byte("ping"))
+	upstream = env.acceptUpstream(t)
+	readExactly(t, upstream, 4, "the new connection's request")
+	writeAll(t, upstream, []byte("pong"))
+	readExactly(t, second, 4, "the new connection's response")
+	if n := env.holder.count(env.holder.serviceAddr, "open"); n != 2 {
+		t.Errorf("holder saw %d opens, want 2", n)
+	}
+}
+
+// A handoff file restores only into the actor that wrote it. Any other actor,
+// such as a clone of the snapshot, gets none of its connections, and the
+// holder drops them instead of waking the owner for them.
+func TestRestoreRefusesAnotherActorsFile(t *testing.T) {
+	roottest.Require(t, "creates network namespaces and uses TCP_REPAIR")
+	ctx := context.Background()
+	env := newTestEnv(t)
+	w := env.startWorker(t, true)
+	w.activate(t)
+	actor := dialFrom(t, w.session.Network.RuntimeNetNS)
+	upstream := env.acceptUpstream(t)
+	writeAll(t, upstream, []byte("hello"))
+	readExactly(t, actor, 5, "hello")
+	dir, _ := suspend(t, w, actor)
+	handoff, err := readFile(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoff.ActorUID = "c0000000-0000-0000-0000-00000000000c"
+	if err := writeFile(dir, handoff); err != nil {
+		t.Fatal(err)
+	}
+
+	w = env.startWorker(t, true)
+	w.activate(t)
+	restored := Restore(ctx, testUID, w.gatewayNS(), dir)
+	if restored == nil || len(restored.conns) != 0 || len(restored.drop) != 1 {
+		t.Fatalf("Restore returned %+v; want only one connection to drop", restored)
+	}
+	for _, table := range []string{"egress-handoff-lock", "egress-handoff"} {
+		if hasTable(t, w.gatewayNS(), table) {
+			t.Fatalf("Restore installed %s for another actor's file", table)
+		}
+	}
+	restored.Adopt(ctx, w.proxy)
+	if n := env.holder.count(env.holder.replicaAddr, "drop"); n != 1 {
+		t.Fatalf("holder replica saw %d drops, want 1", n)
+	}
+	_ = upstream.SetReadDeadline(time.Now().Add(30 * time.Second))
+	if _, err := io.ReadAll(upstream); err != nil && !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("upstream after the drop: %v, want it closed", err)
+	}
+}
+
+// suspend is CheckpointWorkload for the actor's one connection on w: freeze,
+// deactivate, save the actor, dump, stop w. It returns the checkpoint dir
+// and the actor's side of the connection.
+func suspend(t *testing.T, w *testWorker, actor *net.TCPConn) (string, *tcprepair.State) {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	frozen := Freeze(ctx, w.proxy, testUID, w.gatewayNS())
+	checkFrozen(t, frozen, 1)
+	if err := w.proxy.Deactivate(ctx, testUID); err != nil {
+		t.Fatal(err)
+	}
+	st := dumpActor(t, actor)
+	frozen.Dump(ctx, dir)
+	w.stop()
+	frozen.Release()
+	return dir, st
+}
+
+func natRuleCount(t *testing.T, ns netns.Handle) int {
+	t.Helper()
+	c, err := nftables.New(nftables.WithNetNSFd(int(ns)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := &nftables.Table{Family: nftables.TableFamilyIPv4, Name: "egress-handoff"}
+	n := 0
+	for _, chain := range []string{"prerouting", "output"} {
+		rules, err := c.GetRules(table, &nftables.Chain{Name: chain, Table: table})
+		if err != nil {
+			t.Fatal(err)
+		}
+		n += len(rules)
+	}
+	return n
+}
+
+// dialFromPort is dialFrom with a fixed local port.
+func dialFromPort(t *testing.T, ns netns.Handle, port uint16) *net.TCPConn {
+	t.Helper()
+	var client *net.TCPConn
+	if err := netns.Do(context.Background(), ns, func(context.Context) error {
+		d := net.Dialer{LocalAddr: &net.TCPAddr{Port: int(port)}, Timeout: 10 * time.Second}
+		c, err := d.Dial("tcp", testDestination)
+		if err != nil {
+			return err
+		}
+		client = c.(*net.TCPConn)
+		return nil
+	}); err != nil {
+		t.Fatalf("dialing %s from port %d: %v", testDestination, port, err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
 }

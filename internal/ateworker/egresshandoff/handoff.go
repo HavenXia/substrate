@@ -30,6 +30,7 @@ import (
 	"strings"
 
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"go.ate.dev/substrate/internal/resources"
 	"go.ate.dev/substrate/internal/tcprepair"
 )
 
@@ -70,10 +71,32 @@ func Wake(spec *ateworkerpb.WorkloadSpec) string {
 	return ""
 }
 
+// CheckpointHandsOff reports whether a checkpoint of a hold-mode actor
+// hands its connections off, and if not, why. Only a MEMORY checkpoint
+// brings the actor's sockets back. A golden snapshot is restored into other
+// actors, which must not get its connections. ate-worker is not told which
+// checkpoint is golden, so it goes by ateapi's naming: a golden actor is
+// named after its template's UID, in the template's atespace.
+// POC: an ordinary actor named like a UUID in its template's atespace loses
+// the handoff too, and its connections close as they would without hold
+// mode.
+func CheckpointHandsOff(req *ateworkerpb.CheckpointWorkloadRequest) (bool, string) {
+	switch {
+	case req.GetFidelity() != ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY:
+		return false, "not a MEMORY checkpoint"
+	case req.GetAtespace() == req.GetActorTemplateAtespace() && len(resources.ValidateUUID(req.GetActorName(), nil)) == 0:
+		return false, "may be a golden snapshot: the actor is named like a template UID"
+	}
+	return true, ""
+}
+
 // handoffFile is the content of egress-handoff.json.
 type handoffFile struct {
-	Version int           `json:"version"`
-	Conns   []handoffConn `json:"conns"`
+	Version int `json:"version"`
+	// ActorUID owns the connections; a restore into any other actor, such
+	// as a clone of a snapshot, refuses them.
+	ActorUID string        `json:"actorUID"`
+	Conns    []handoffConn `json:"conns"`
 }
 
 type handoffConn struct {
@@ -102,7 +125,8 @@ func writeFile(dir string, handoff *handoffFile) error {
 }
 
 // readFile returns an error wrapping os.ErrNotExist if dir has no handoff
-// file.
+// file. A file of another version comes back with the error, so its
+// connections can still be dropped.
 func readFile(dir string) (*handoffFile, error) {
 	data, err := os.ReadFile(filepath.Join(dir, FileName))
 	if err != nil {
@@ -113,7 +137,7 @@ func readFile(dir string) (*handoffFile, error) {
 		return nil, fmt.Errorf("while parsing %s: %w", FileName, err)
 	}
 	if handoff.Version != fileVersion {
-		return nil, fmt.Errorf("%s has version %d, want %d", FileName, handoff.Version, fileVersion)
+		return &handoff, fmt.Errorf("%s has version %d, want %d", FileName, handoff.Version, fileVersion)
 	}
 	return &handoff, nil
 }
