@@ -1,0 +1,473 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package egress
+
+// POC: hold mode. Actor connections go to the egress holder, which can park
+// them while the actor is checkpointed; Freeze and Adopt hand the actor-side
+// sockets to the worker and back.
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const holdCopyBufSize = 32 << 10
+
+// FrozenConn is an actor connection stopped by Freeze and parked at the holder.
+type FrozenConn struct {
+	ID, Destination string
+	Conn            *net.TCPConn // actor-side socket; caller owns it now
+	UpSent          int64        // bytes written to the holder (confirmed by park)
+	DownWritten     int64        // bytes accepted by the actor socket (kernel), holder -> actor
+
+	holder *HolderClient
+}
+
+// Drop tells the holder this conn will not be handed off, so it closes the
+// upstream now instead of waking the actor for it. The caller still closes
+// Conn.
+func (fc FrozenConn) Drop(ctx context.Context) error {
+	if fc.holder == nil {
+		return fmt.Errorf("egress: connection %s has no holder", fc.ID)
+	}
+	return fc.holder.drop(ctx, fc.ID, fc.Destination)
+}
+
+// AdoptedConn is a restored actor connection to attach to its parked upstream.
+type AdoptedConn struct {
+	ID, Destination     string
+	Conn                *net.TCPConn
+	UpSent, DownWritten int64
+	UnsentTail          []byte // from tcprepair.Restore; written to Conn before new holder bytes
+}
+
+// holdConn is one actor connection relayed through the holder.
+type holdConn struct {
+	id, destination string
+	actor           *net.TCPConn
+	holder          net.Conn
+
+	upSent      atomic.Int64
+	downWritten atomic.Int64
+	freezing    atomic.Bool
+	// upErr records a failed holder write; the up offset is then unknown.
+	upErr atomic.Bool
+
+	mu sync.Mutex
+	// detached means Freeze owns the sockets and nothing else may close them.
+	detached bool
+
+	// done is closed once both copy loops have exited. frozen and halfClosed
+	// are set before that: whether Freeze stopped a loop, and whether a loop
+	// ended on its own.
+	done       chan struct{}
+	frozen     bool
+	halfClosed bool
+}
+
+func newHoldConn(id, destination string, actor *net.TCPConn, holder net.Conn) *holdConn {
+	return &holdConn{id: id, destination: destination, actor: actor, holder: holder, done: make(chan struct{})}
+}
+
+func (c *holdConn) close() {
+	_ = c.actor.Close()
+	closeRaw(c.holder)
+}
+
+// abort is close for a conn that did not end on its own: the holder sees a
+// reset and closes the upstream, rather than a FIN it would take for the
+// actor's half-close.
+func (c *holdConn) abort() {
+	// Holder first: closing the actor ends copyUp, which would send a
+	// close_notify.
+	resetRaw(c.holder)
+	_ = c.actor.Close()
+}
+
+// closeRaw closes a holder data conn without sending a TLS close_notify,
+// which can block for seconds on a full window.
+func closeRaw(conn net.Conn) {
+	_ = rawConn(conn).Close()
+}
+
+// resetRaw closes a holder data conn with a TCP reset.
+func resetRaw(conn net.Conn) {
+	raw := rawConn(conn)
+	if tcp, ok := raw.(*net.TCPConn); ok {
+		_ = tcp.SetLinger(0)
+	}
+	_ = raw.Close()
+}
+
+func rawConn(conn net.Conn) net.Conn {
+	if b, ok := conn.(*bufferedConn); ok {
+		conn = b.Conn
+	}
+	if t, ok := conn.(*tls.Conn); ok {
+		conn = t.NetConn()
+	}
+	return conn
+}
+
+func (c *holdConn) closeIfAttached() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.detached {
+		c.abort()
+	}
+}
+
+// beginFreeze detaches the conn and unblocks both copy loops without closing
+// or half-closing either socket.
+func (c *holdConn) beginFreeze() {
+	c.mu.Lock()
+	c.detached = true
+	c.mu.Unlock()
+	c.freezing.Store(true)
+	past := time.Unix(1, 0)
+	_ = c.actor.SetReadDeadline(past)
+	_ = c.actor.SetWriteDeadline(past)
+	_ = c.holder.SetReadDeadline(past)
+}
+
+// pump runs both copy loops until they exit; prefix goes to the actor before
+// any holder byte. frozen reports that Freeze stopped a loop, halfClosed that
+// a loop ended on its own.
+func (c *holdConn) pump(prefix []byte) (frozen, halfClosed bool) {
+	results := make(chan bool, 2)
+	go func() { results <- c.copyUp() }()
+	go func() { results <- c.copyDown(prefix) }()
+	a, b := <-results, <-results
+	return a || b, !a || !b
+}
+
+// copyUp copies actor -> holder. A write to the holder always completes or
+// fails before the loop exits, so upSent is what the holder was sent.
+func (c *holdConn) copyUp() (frozen bool) {
+	buf := make([]byte, holdCopyBufSize)
+	for {
+		n, readErr := c.actor.Read(buf)
+		if n > 0 {
+			w, err := c.holder.Write(buf[:n])
+			c.upSent.Add(int64(w))
+			if err != nil {
+				c.upErr.Store(true)
+				if c.freezing.Load() {
+					return true
+				}
+				closeWrite(c.holder)
+				return false
+			}
+		}
+		if readErr != nil {
+			// A FIN from the actor is not replayed after a restore, so pass it
+			// on even while freezing.
+			if errors.Is(readErr, io.EOF) || !c.freezing.Load() {
+				closeWrite(c.holder)
+				return false
+			}
+			return true
+		}
+	}
+}
+
+// copyDown copies holder -> actor. While freezing, bytes the actor socket did
+// not accept are dropped; the holder resends them from downWritten.
+func (c *holdConn) copyDown(prefix []byte) (frozen bool) {
+	write := func(p []byte) (stop, frozen bool) {
+		if c.freezing.Load() {
+			return true, true
+		}
+		w, err := c.actor.Write(p)
+		c.downWritten.Add(int64(w))
+		if err != nil {
+			if c.freezing.Load() {
+				return true, true
+			}
+			closeWrite(c.actor)
+			return true, false
+		}
+		return false, false
+	}
+	if len(prefix) > 0 {
+		if stop, frozen := write(prefix); stop {
+			return frozen
+		}
+	}
+	buf := make([]byte, holdCopyBufSize)
+	for {
+		n, readErr := c.holder.Read(buf)
+		if n > 0 {
+			if stop, frozen := write(buf[:n]); stop {
+				return frozen
+			}
+		}
+		if readErr != nil {
+			// The holder repeats an upstream EOF on attach, so a freeze
+			// does not pass it on.
+			if c.freezing.Load() {
+				return true
+			}
+			closeWrite(c.actor)
+			return false
+		}
+	}
+}
+
+// openHold opens a holder connection for a newly accepted actor connection.
+// The caller has added it to active.wg.
+func (e *Proxy) openHold(active *activation, downstream *net.TCPConn) {
+	defer active.wg.Done()
+	destination, err := e.originalDestination(downstream)
+	if err != nil {
+		slog.WarnContext(active.ctx, "atunnel failed to resolve original egress destination", slog.Any("err", err))
+		_ = downstream.Close()
+		return
+	}
+	id := newConnID()
+	dialCtx, cancelDial := context.WithTimeout(active.ctx, e.tunnelOpenTimeout)
+	holder, err := active.holder.open(dialCtx, id, destination)
+	cancelDial()
+	if err != nil {
+		slog.WarnContext(active.ctx, "atunnel failed to open egress holder connection", slog.String("destination", destination), slog.Any("err", err))
+		_ = downstream.Close()
+		return
+	}
+	c := newHoldConn(id, destination, downstream, holder)
+	if !e.registerHold(active, c) {
+		// POC: a conn still opening when Freeze ran is closed.
+		c.abort()
+		return
+	}
+	e.runHold(active, c, nil)
+}
+
+func (e *Proxy) registerHold(active *activation, c *holdConn) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if active.ctx.Err() != nil || active.frozen {
+		return false
+	}
+	if active.conns == nil {
+		active.conns = map[string]*holdConn{}
+	}
+	active.conns[c.id] = c
+	return true
+}
+
+func (e *Proxy) unregisterHold(active *activation, c *holdConn) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if active.conns[c.id] == c {
+		delete(active.conns, c.id)
+	}
+}
+
+// runHold copies until the conn ends or is frozen. A frozen conn is left
+// open for Freeze.
+func (e *Proxy) runHold(active *activation, c *holdConn, prefix []byte) {
+	stop := context.AfterFunc(active.ctx, c.closeIfAttached)
+	defer stop()
+	c.frozen, c.halfClosed = c.pump(prefix)
+	close(c.done)
+	if c.frozen {
+		return
+	}
+	e.unregisterHold(active, c)
+	c.close()
+}
+
+// Freeze stops the actor's hold-mode connections without closing them, parks
+// each at the holder, and hands the actor-side sockets to the caller. New
+// connections are refused from now on. A conn that cannot be parked is
+// closed and left out of the result.
+//
+// ctx bounds the wait for the copy loops; each park then gets its own
+// holderExchangeTimeout, so one stuck conn does not fail the others.
+func (e *Proxy) Freeze(ctx context.Context, actorUID string) ([]FrozenConn, error) {
+	e.mu.Lock()
+	active := e.active[actorUID]
+	switch {
+	case active == nil || active.ctx.Err() != nil:
+		e.mu.Unlock()
+		return nil, fmt.Errorf("egress: actor %s has no active egress", actorUID)
+	case active.holder == nil:
+		e.mu.Unlock()
+		return nil, fmt.Errorf("egress: actor %s egress is not in hold mode", actorUID)
+	case active.frozen:
+		e.mu.Unlock()
+		return nil, fmt.Errorf("egress: actor %s egress is already frozen", actorUID)
+	}
+	active.frozen = true
+	conns := make([]*holdConn, 0, len(active.conns))
+	for _, c := range active.conns {
+		conns = append(conns, c)
+	}
+	e.mu.Unlock()
+
+	for _, c := range conns {
+		c.beginFreeze()
+	}
+	results := make([]*FrozenConn, len(conns))
+	var wg sync.WaitGroup
+	for i, c := range conns {
+		wg.Go(func() {
+			select {
+			case <-c.done:
+			case <-ctx.Done():
+				// An up write into a holder that stopped reading; give up on it.
+				_ = c.holder.SetWriteDeadline(time.Unix(1, 0))
+				<-c.done
+			}
+			if !c.frozen {
+				// It ended on its own and runHold closed it.
+				return
+			}
+			parkCtx := context.WithoutCancel(ctx)
+			fc, err := e.park(parkCtx, active, c)
+			e.unregisterHold(active, c)
+			if err != nil {
+				slog.WarnContext(ctx, "atunnel could not freeze an egress connection; closing it",
+					slog.String("actorUID", actorUID), slog.String("connID", c.id), slog.Any("err", err))
+				c.abort()
+				// Best effort, in case the holder parked it anyway.
+				dropCtx, cancel := context.WithTimeout(parkCtx, holderDropTimeout)
+				_ = active.holder.drop(dropCtx, c.id, c.destination)
+				cancel()
+				return
+			}
+			results[i] = &fc
+		})
+	}
+	wg.Wait()
+	var frozen []FrozenConn
+	for _, fc := range results {
+		if fc != nil {
+			frozen = append(frozen, *fc)
+		}
+	}
+	return frozen, nil
+}
+
+func (e *Proxy) park(ctx context.Context, active *activation, c *holdConn) (FrozenConn, error) {
+	if c.upErr.Load() {
+		return FrozenConn{}, fmt.Errorf("egress: write to holder failed; up offset unknown")
+	}
+	if c.halfClosed {
+		// The socket is past ESTABLISHED, which tcprepair cannot dump, and
+		// the holder may not have read a FIN atunnel passed on.
+		// POC: half-closed connections are not handed off.
+		return FrozenConn{}, fmt.Errorf("egress: connection is half-closed")
+	}
+	upSent, downWritten := c.upSent.Load(), c.downWritten.Load()
+	holderDown, err := active.holder.park(ctx, c.id, c.destination, upSent, downWritten)
+	if err != nil {
+		return FrozenConn{}, err
+	}
+	if holderDown < downWritten {
+		return FrozenConn{}, fmt.Errorf("egress: holder wrote %d down bytes, actor accepted %d", holderDown, downWritten)
+	}
+	// The holder has closed its side already.
+	closeRaw(c.holder)
+	if err := c.actor.SetDeadline(time.Time{}); err != nil {
+		return FrozenConn{}, fmt.Errorf("egress: clearing actor socket deadline: %w", err)
+	}
+	return FrozenConn{ID: c.id, Destination: c.destination, Conn: c.actor, UpSent: upSent, DownWritten: downWritten, holder: active.holder}, nil
+}
+
+// Adopt attaches restored actor sockets to their parked holder connections
+// and resumes copying, so they can be frozen again. It takes ownership of
+// every conn and closes the ones it cannot attach.
+func (e *Proxy) Adopt(actorUID string, conns []AdoptedConn) error {
+	e.mu.Lock()
+	active := e.active[actorUID]
+	var err error
+	switch {
+	case active == nil || active.ctx.Err() != nil || active.dialer == nil:
+		err = fmt.Errorf("egress: actor %s has no active egress", actorUID)
+	case active.holder == nil:
+		err = fmt.Errorf("egress: actor %s egress is not in hold mode", actorUID)
+	case active.frozen:
+		err = fmt.Errorf("egress: actor %s egress is frozen", actorUID)
+	}
+	e.mu.Unlock()
+	if err != nil {
+		for _, ac := range conns {
+			if ac.Conn != nil {
+				_ = ac.Conn.Close()
+			}
+		}
+		return err
+	}
+
+	var errs []error
+	for _, ac := range conns {
+		if err := e.adoptOne(active, ac); err != nil {
+			if ac.Conn != nil {
+				_ = ac.Conn.Close()
+			}
+			errs = append(errs, fmt.Errorf("egress: adopting connection %s: %w", ac.ID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (e *Proxy) adoptOne(active *activation, ac AdoptedConn) error {
+	if ac.Conn == nil {
+		return fmt.Errorf("no socket")
+	}
+	if ac.UpSent < 0 || ac.DownWritten < int64(len(ac.UnsentTail)) {
+		return fmt.Errorf("invalid offsets: up %d, down %d, unsent tail %d", ac.UpSent, ac.DownWritten, len(ac.UnsentTail))
+	}
+	ctx, cancel := context.WithTimeout(active.ctx, e.tunnelOpenTimeout)
+	holder, err := active.holder.attach(ctx, ac.ID, ac.Destination, ac.DownWritten, ac.UpSent)
+	cancel()
+	if err != nil {
+		return err
+	}
+	c := newHoldConn(ac.ID, ac.Destination, ac.Conn, holder)
+	c.upSent.Store(ac.UpSent)
+	// The unsent tail is already counted in DownWritten; count it again as it
+	// is written so a second freeze reports what the socket accepted.
+	c.downWritten.Store(ac.DownWritten - int64(len(ac.UnsentTail)))
+	e.mu.Lock()
+	ok := active.ctx.Err() == nil && !active.frozen
+	if ok {
+		if active.conns == nil {
+			active.conns = map[string]*holdConn{}
+		}
+		active.conns[c.id] = c
+		active.wg.Add(1)
+	}
+	e.mu.Unlock()
+	if !ok {
+		resetRaw(holder)
+		return fmt.Errorf("actor egress was deactivated or frozen")
+	}
+	tail := append([]byte(nil), ac.UnsentTail...)
+	go func() {
+		defer active.wg.Done()
+		e.runHold(active, c, tail)
+	}()
+	return nil
+}

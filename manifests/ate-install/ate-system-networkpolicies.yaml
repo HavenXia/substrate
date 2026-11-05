@@ -204,6 +204,9 @@ spec:
     ports:
     - protocol: TCP
       port: https
+    # POC: egress holder for hold-mode actors.
+    - protocol: TCP
+      port: holder
 ---
 # Metrics and health endpoints. Kubelet probes come from the node and scrapers
 # run in whatever namespace the monitoring stack uses (GKE Managed Prometheus,

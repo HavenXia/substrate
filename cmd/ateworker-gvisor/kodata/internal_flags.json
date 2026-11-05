@@ -19,7 +19,8 @@
     },
     "restore": {
       "globalFlags": [
-        "--cpu-num-from-quota"
+        "--cpu-num-from-quota",
+        "-allow-connected-on-save"
       ],
       "subcommandFlags": [
         "-background",

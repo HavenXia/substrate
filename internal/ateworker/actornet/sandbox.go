@@ -18,6 +18,7 @@ package actornet
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -201,9 +202,13 @@ func setupVethPair(ctx context.Context, cfg SandboxNetworkConfig, actorNS netns.
 		if err := prepareNamespace(ctx); err != nil {
 			return err
 		}
+		gatewayMAC, actorMAC := vethMACs(cfg.ActorUID)
 		veth := &netlink.Veth{
-			LinkAttrs: netlink.LinkAttrs{Name: gatewayVethName},
+			LinkAttrs: netlink.LinkAttrs{Name: gatewayVethName, HardwareAddr: gatewayMAC},
 			PeerName:  ActorVethName,
+			// Fixed per actor, so a restored gVisor's neighbor entries stay
+			// valid on a new veth. POC: for the egress handoff.
+			PeerHardwareAddr: actorMAC,
 			// Create the peer directly in the actor's namespace. Moving a
 			// netdev across namespaces afterwards costs several times the
 			// whole setup, all of it under the global RTNL lock, and this
@@ -248,6 +253,18 @@ func setupVethPair(ctx context.Context, cfg SandboxNetworkConfig, actorNS netns.
 		return 0, err
 	}
 	return outer, nil
+}
+
+// vethMACs derives the veth pair's MACs from the actor UID: unicast, locally
+// administered, and different from each other.
+func vethMACs(actorUID string) (gateway, actor net.HardwareAddr) {
+	sum := sha256.Sum256([]byte(actorUID))
+	gateway = net.HardwareAddr(append([]byte(nil), sum[0:6]...))
+	actor = net.HardwareAddr(append([]byte(nil), sum[0:6]...))
+	gateway[0] = gateway[0]&^0x01 | 0x02
+	actor[0] = gateway[0]
+	actor[5] = gateway[5] ^ 0x01
+	return gateway, actor
 }
 
 func linkUp(name string) error {

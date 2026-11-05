@@ -1,0 +1,304 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Command slowserver is the egress target of the suspend-on-egress POC. It
+// answers like a slow LLM API: /slow holds the request for a while and then
+// returns a verifiable body, /stream sends a line every few seconds.
+//
+// /slow body: one JSON line (kind "slow", server timestamps, payload size and
+// sha256), then the payload itself. /stream body: JSON lines, the last of
+// which (kind "summary") carries the sha256 of every line before it.
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"net/http"
+	"os"
+	"strconv"
+	"sync/atomic"
+	"time"
+)
+
+const maxPayload = 64 << 20
+
+var requestSeq atomic.Int64
+
+func main() {
+	listen := flag.String("listen", ":8080", "listen address")
+	flag.Parse()
+	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds | log.LUTC)
+	log.SetOutput(os.Stdout)
+
+	srv := &http.Server{
+		Addr:              *listen,
+		Handler:           newMux(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	log.Printf("slowserver listening on %s", *listen)
+	log.Fatal(srv.ListenAndServe())
+}
+
+func newMux() http.Handler {
+	mux := http.NewServeMux()
+	// Not logged: the readiness probe would flood the log.
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "ok\n")
+	})
+	mux.Handle("GET /slow", logged(handleSlow))
+	mux.Handle("GET /stream", logged(handleStream))
+	return mux
+}
+
+// requestInfo is what a handler reports to the request log line.
+type requestInfo struct {
+	id  int64
+	err string
+}
+
+type infoKey struct{}
+
+func infoFrom(ctx context.Context) *requestInfo {
+	return ctx.Value(infoKey{}).(*requestInfo)
+}
+
+type countingWriter struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+}
+
+func (w *countingWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.bytes += int64(n)
+	return n, err
+}
+
+// Unwrap lets http.ResponseController reach the Flusher.
+func (w *countingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func logged(h http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		info := &requestInfo{id: requestSeq.Add(1)}
+		start := time.Now()
+		log.Printf("req start id=%d remote=%s %s %s", info.id, r.RemoteAddr, r.Method, r.URL.RequestURI())
+		cw := &countingWriter{ResponseWriter: w}
+		h(cw, r.WithContext(context.WithValue(r.Context(), infoKey{}, info)))
+		suffix := ""
+		if info.err != "" {
+			suffix = " err=" + strconv.Quote(info.err)
+		}
+		log.Printf("req done id=%d status=%d bytes=%d elapsed=%s%s",
+			info.id, cw.status, cw.bytes, time.Since(start).Round(time.Millisecond), suffix)
+	})
+}
+
+// slowHead is the first line of a /slow body.
+type slowHead struct {
+	Kind   string    `json:"kind"`
+	ID     int64     `json:"id"`
+	Sec    float64   `json:"sec"`
+	Bytes  int       `json:"bytes"`
+	SHA256 string    `json:"sha256"`
+	Start  time.Time `json:"start"`
+	End    time.Time `json:"end"`
+}
+
+func handleSlow(w http.ResponseWriter, r *http.Request) {
+	info := infoFrom(r.Context())
+	sec, err := floatParam(r, "sec", 10)
+	if err != nil {
+		badRequest(w, info, err)
+		return
+	}
+	size, err := intParam(r, "bytes", 64<<10)
+	if err != nil || size < 0 || size > maxPayload {
+		badRequest(w, info, fmt.Errorf("bytes must be 0..%d", maxPayload))
+		return
+	}
+
+	start := time.Now()
+	if err := sleepCtx(r.Context(), seconds(sec)); err != nil {
+		info.err = fmt.Sprintf("client went away after %s while waiting: %v", time.Since(start).Round(time.Millisecond), err)
+		return
+	}
+
+	payload := makePayload(size)
+	sum := sha256.Sum256(payload)
+	head, _ := json.Marshal(slowHead{
+		Kind: "slow", ID: info.id, Sec: sec, Bytes: size, SHA256: hex.EncodeToString(sum[:]),
+		Start: start.UTC(), End: time.Now().UTC(),
+	})
+	head = append(head, '\n')
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(head)+len(payload)))
+	w.Header().Set("X-Payload-Sha256", hex.EncodeToString(sum[:]))
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(head); err != nil {
+		info.err = "write: " + err.Error()
+		return
+	}
+	if _, err := w.Write(payload); err != nil {
+		info.err = "write: " + err.Error()
+	}
+}
+
+// streamLine is one line of a /stream body. The last line has kind
+// "summary", Lines and SHA256 (over every byte before it).
+type streamLine struct {
+	Kind    string    `json:"kind"`
+	ID      int64     `json:"id"`
+	Seq     int       `json:"seq,omitempty"`
+	T       time.Time `json:"t"`
+	Elapsed string    `json:"elapsed"`
+	Lines   int       `json:"lines,omitempty"`
+	SHA256  string    `json:"sha256,omitempty"`
+}
+
+func handleStream(w http.ResponseWriter, r *http.Request) {
+	info := infoFrom(r.Context())
+	sec, err := floatParam(r, "sec", 60)
+	if err != nil {
+		badRequest(w, info, err)
+		return
+	}
+	every, err := floatParam(r, "every", 5)
+	if err != nil || every <= 0 {
+		badRequest(w, info, errors.New("every must be > 0"))
+		return
+	}
+
+	rc := http.NewResponseController(w)
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	start := time.Now()
+	h := sha256.New()
+	lines := 0
+	write := func(l streamLine) error {
+		l.ID = info.id
+		l.T = time.Now().UTC()
+		l.Elapsed = time.Since(start).Round(time.Millisecond).String()
+		b, _ := json.Marshal(l)
+		b = append(b, '\n')
+		if _, err := w.Write(b); err != nil {
+			return err
+		}
+		if l.Kind != "summary" {
+			h.Write(b)
+			lines++
+		}
+		return rc.Flush()
+	}
+
+	// The start line goes out at once, like the headers of a streaming API.
+	if err := write(streamLine{Kind: "start"}); err != nil {
+		info.err = "write: " + err.Error()
+		return
+	}
+	n := int(math.Floor(sec/every + 1e-9))
+	for seq := 1; seq <= n; seq++ {
+		if err := sleepCtx(r.Context(), time.Until(start.Add(seconds(every*float64(seq))))); err != nil {
+			info.err = fmt.Sprintf("client went away after %s at seq=%d: %v", time.Since(start).Round(time.Millisecond), seq, err)
+			return
+		}
+		if err := write(streamLine{Kind: "line", Seq: seq}); err != nil {
+			info.err = fmt.Sprintf("write at seq=%d: %v", seq, err)
+			return
+		}
+		log.Printf("stream id=%d seq=%d written", info.id, seq)
+	}
+	if err := sleepCtx(r.Context(), time.Until(start.Add(seconds(sec)))); err != nil {
+		info.err = fmt.Sprintf("client went away after %s before summary: %v", time.Since(start).Round(time.Millisecond), err)
+		return
+	}
+	if err := write(streamLine{Kind: "summary", Lines: lines, SHA256: hex.EncodeToString(h.Sum(nil))}); err != nil {
+		info.err = "write summary: " + err.Error()
+	}
+}
+
+// makePayload returns n deterministic printable bytes: hex of sha256 over a
+// counter, so an offset error cannot hide behind a short repeating pattern.
+func makePayload(n int) []byte {
+	out := make([]byte, 0, n+64)
+	var block [8 + 16]byte
+	copy(block[8:], "llm-suspend-poc:")
+	for i := uint64(0); len(out) < n; i++ {
+		binary.BigEndian.PutUint64(block[:8], i)
+		sum := sha256.Sum256(block[:])
+		out = hex.AppendEncode(out, sum[:])
+	}
+	return out[:n]
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	}
+}
+
+func seconds(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
+
+func floatParam(r *http.Request, name string, def float64) (float64, error) {
+	v := r.URL.Query().Get(name)
+	if v == "" {
+		return def, nil
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil || f < 0 || math.IsInf(f, 0) || math.IsNaN(f) {
+		return 0, fmt.Errorf("%s must be a non-negative number", name)
+	}
+	return f, nil
+}
+
+func intParam(r *http.Request, name string, def int) (int, error) {
+	v := r.URL.Query().Get(name)
+	if v == "" {
+		return def, nil
+	}
+	return strconv.Atoi(v)
+}
+
+func badRequest(w http.ResponseWriter, info *requestInfo, err error) {
+	info.err = err.Error()
+	http.Error(w, err.Error(), http.StatusBadRequest)
+}

@@ -406,6 +406,8 @@ func TestGetEgressPolicy(t *testing.T) {
 // fakeAtelet serves an egress policy response as the node's atelet would.
 type fakeAtelet struct {
 	ateletpb.UnimplementedWorkerSupportServer
+	// ca signs minted actor certificates.
+	ca testCA
 
 	mu   sync.Mutex
 	resp *ateletpb.GetActorEgressPolicyResponse
@@ -417,6 +419,30 @@ func (a *fakeAtelet) GetActorEgressPolicy(_ context.Context, req *ateletpb.GetAc
 	defer a.mu.Unlock()
 	a.got = append(a.got, req)
 	return a.resp, nil
+}
+
+func (a *fakeAtelet) MintActorCertificate(_ context.Context, req *ateletpb.MintActorCertificateRequest) (*ateletpb.MintActorCertificateResponse, error) {
+	csr, err := x509.ParseCertificateRequest(req.GetCertificateSigningRequest())
+	if err != nil || csr.CheckSignature() != nil {
+		return nil, status.Error(codes.InvalidArgument, "invalid CSR")
+	}
+	id, err := url.Parse(fmt.Sprintf("spiffe://substrate-actor.local/worker-for-actor/%s/%s", req.GetActorAtespace(), req.GetActorName()))
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		URIs:         []*url.URL{id},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, a.ca.cert, csr.PublicKey, a.ca.key)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	return &ateletpb.MintActorCertificateResponse{ActorCertificates: [][]byte{der}}, nil
 }
 
 func (a *fakeAtelet) respond(resp *ateletpb.GetActorEgressPolicyResponse) {
@@ -480,7 +506,7 @@ func serveAtelet(t *testing.T, ca testCA, ateletID string) *fakeAtelet {
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		ClientCAs:    clientCAs,
 	})))
-	atelet := &fakeAtelet{}
+	atelet := &fakeAtelet{ca: ca}
 	ateletpb.RegisterWorkerSupportServer(server, atelet)
 	go func() { _ = server.Serve(lis) }()
 	t.Cleanup(server.Stop)

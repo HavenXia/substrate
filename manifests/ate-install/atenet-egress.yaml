@@ -1392,6 +1392,10 @@ spec:
         # drain sequence dials a closed port, reads the connection refusal as
         # "Envoy already exited", and reports a drain it never performed.
         - --envoy-admin-address=127.0.0.1:15000
+        # POC: the egress holder keeps upstream connections of hold-mode actors
+        # open across suspend. atunnel dials it directly, bypassing Envoy.
+        - --holder-listen-address=:15443
+        - --holder-serving-cert=/run/servicedns.podcert.ate.dev/credential-bundle.pem
         # Egress credential-injection flags. The installer replaces this marker
         # with the --credential-provider-* flags for the providers that the
         # installer's --credential-provider selects, or removes it when that is
@@ -1428,6 +1432,8 @@ spec:
         ports:
         - name: extproc
           containerPort: 50051
+        - name: holder
+          containerPort: 15443
         - name: metrics
           containerPort: 9090
         - name: health
@@ -1518,4 +1524,9 @@ spec:
   - name: https
     port: 443
     targetPort: https
+    protocol: TCP
+  # POC: egress holder.
+  - name: holder
+    port: 15443
+    targetPort: holder
     protocol: TCP

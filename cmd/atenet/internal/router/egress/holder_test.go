@@ -1,0 +1,774 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package egress
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"go.ate.dev/substrate/api/ateapi/v1"
+	"go.ate.dev/substrate/internal/resources"
+)
+
+const holderTestServerName = "atenet-egress.ate-system.svc"
+
+var (
+	holderTestActor  = resources.ActorRef{Atespace: testEgressAtespace, Name: testEgressActor}
+	holderOtherActor = resources.ActorRef{Atespace: testEgressAtespace, Name: "other-actor"}
+)
+
+// holderFakeClient is the slice of ateapi the holder calls.
+type holderFakeClient struct {
+	ateapi.ControlClient
+	state  atomic.Int32
+	policy atomic.Pointer[ateapi.EgressPolicy]
+
+	// resumeFailures is how many Aborted answers ResumeActor gives before OK.
+	resumeFailures atomic.Int32
+	resumeCalls    atomic.Int32
+	// resumeGate, when set, holds each ResumeActor until it is closed.
+	resumeGate chan struct{}
+
+	mu       sync.Mutex
+	resumed  []resources.ActorRef
+	getCalls []ateapi.ActorState
+}
+
+func newHolderFakeClient() *holderFakeClient {
+	f := &holderFakeClient{}
+	f.setState(ateapi.ActorState_ACTOR_STATE_RUNNING)
+	f.policy.Store(allowAllPolicy())
+	return f
+}
+
+func (f *holderFakeClient) setState(s ateapi.ActorState) { f.state.Store(int32(s)) }
+
+func (f *holderFakeClient) GetActor(_ context.Context, req *ateapi.GetActorRequest, _ ...grpc.CallOption) (*ateapi.Actor, error) {
+	state := ateapi.ActorState(f.state.Load())
+	f.mu.Lock()
+	f.getCalls = append(f.getCalls, state)
+	f.mu.Unlock()
+	return &ateapi.Actor{
+		Metadata: &ateapi.ResourceMetadata{Atespace: req.GetActor().GetAtespace(), Name: req.GetActor().GetName()},
+		Status:   &ateapi.ActorStatus{State: state},
+	}, nil
+}
+
+func (f *holderFakeClient) GetActorEgressPolicy(context.Context, *ateapi.GetActorEgressPolicyRequest, ...grpc.CallOption) (*ateapi.EgressPolicy, error) {
+	p := f.policy.Load()
+	if p == nil {
+		return nil, status.Error(codes.NotFound, "EgressPolicy not found")
+	}
+	return p, nil
+}
+
+func (f *holderFakeClient) ResumeActor(ctx context.Context, req *ateapi.ResumeActorRequest, _ ...grpc.CallOption) (*ateapi.ResumeActorResponse, error) {
+	f.resumeCalls.Add(1)
+	f.mu.Lock()
+	f.resumed = append(f.resumed, resources.ActorRefFromObjectRef(req.GetActor()))
+	f.mu.Unlock()
+	if f.resumeGate != nil {
+		select {
+		case <-f.resumeGate:
+		case <-ctx.Done():
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}
+	}
+	if f.resumeFailures.Add(-1) >= 0 {
+		return nil, status.Error(codes.Aborted, "another operation is in progress for this actor")
+	}
+	return &ateapi.ResumeActorResponse{Resumed: true}, nil
+}
+
+type holderTestEnv struct {
+	holder      *Holder
+	client      *holderFakeClient
+	addr        string
+	actorCA     *testCA
+	serverRoots *x509.CertPool
+}
+
+func newHolderTestEnv(t *testing.T) *holderTestEnv {
+	t.Helper()
+	return newHolderTestEnvWithListener(t, func(l net.Listener) net.Listener { return l })
+}
+
+func newHolderTestEnvWithListener(t *testing.T, wrap func(net.Listener) net.Listener) *holderTestEnv {
+	t.Helper()
+	actorCA := newTestCA(t, "actor-identity")
+	serverCA := newTestCA(t, "servicedns")
+	bundle := filepath.Join(t.TempDir(), "credential-bundle.pem")
+	writeServingBundle(t, serverCA, bundle)
+
+	client := newHolderFakeClient()
+	holder := NewHolder(New(client, actorCA.loadRoots, 0, nil), bundle)
+	holder.parkWait = 200 * time.Millisecond
+	holder.resumeInterval = 10 * time.Millisecond
+	holder.resumeBudget = 5 * time.Second
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- holder.Serve(ctx, wrap(lis)) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	})
+
+	roots := x509.NewCertPool()
+	roots.AddCert(serverCA.cert)
+	return &holderTestEnv{holder: holder, client: client, addr: lis.Addr().String(), actorCA: actorCA, serverRoots: roots}
+}
+
+// writeServingBundle writes a credential bundle for holderTestServerName.
+func writeServingBundle(t *testing.T, ca *testCA, path string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(10),
+		Subject:      pkix.Name{CommonName: holderTestServerName},
+		DNSNames:     []string{holderTestServerName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}, ca.cert, &key.PublicKey, ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	out = append(out, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+	if err := os.WriteFile(path, out, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// actorCert issues the worker-for-actor client certificate atunnel presents.
+func (ca *testCA) actorCert(t *testing.T, ref resources.ActorRef) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: ref.Name},
+		URIs:         []*url.URL{resources.WorkerForActorSPIFFEID(ref)},
+		NotBefore:    time.Now().Add(-5 * time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}, ca.cert, &key.PublicKey, ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// holderTestConn is one client TLS conn after the holder's response.
+type holderTestConn struct {
+	tls  *tls.Conn
+	r    *bufio.Reader
+	resp *http.Response
+}
+
+func (c *holderTestConn) Read(p []byte) (int, error)  { return c.r.Read(p) }
+func (c *holderTestConn) Write(p []byte) (int, error) { return c.tls.Write(p) }
+
+// do sends one holder request as atunnel would.
+func (e *holderTestEnv) do(t *testing.T, cert tls.Certificate, op, id, dest string, headerPairs ...string) *holderTestConn {
+	t.Helper()
+	conn, err := tls.Dial("tcp", e.addr, &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		ServerName:   holderTestServerName,
+		RootCAs:      e.serverRoots,
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"http/1.1"},
+	})
+	if err != nil {
+		t.Fatalf("dialing the holder: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Host: dest}, Host: dest, Header: http.Header{}}
+	req.Header.Set(holderOpHeader, op)
+	req.Header.Set(holderConnIDHeader, id)
+	for i := 0; i+1 < len(headerPairs); i += 2 {
+		req.Header.Set(headerPairs[i], headerPairs[i+1])
+	}
+	if err := req.Write(conn); err != nil {
+		t.Fatalf("writing %s request: %v", op, err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		t.Fatalf("reading %s response: %v", op, err)
+	}
+	return &holderTestConn{tls: conn, r: br, resp: resp}
+}
+
+func wantHolderStatus(t *testing.T, c *holderTestConn, want int) {
+	t.Helper()
+	if c.resp.StatusCode != want {
+		t.Fatalf("status = %d, want %d", c.resp.StatusCode, want)
+	}
+}
+
+func offsets(down, up int64) []string {
+	return []string{holderDownOffsetHeader, strconv.FormatInt(down, 10), holderUpOffsetHeader, strconv.FormatInt(up, 10)}
+}
+
+// startUpstream serves each accepted connection with handle.
+func startUpstream(t *testing.T, handle func(*net.TCPConn)) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lis.Close() })
+	go func() {
+		for {
+			conn, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			go handle(conn.(*net.TCPConn))
+		}
+	}()
+	return lis.Addr().String()
+}
+
+func readN(t *testing.T, r io.Reader, n int) string {
+	t.Helper()
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		t.Fatalf("reading %d bytes: %v (got %q)", n, err, buf)
+	}
+	return string(buf)
+}
+
+func wantEOF(t *testing.T, r io.Reader) {
+	t.Helper()
+	rest, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("want a clean EOF, got %v", err)
+	}
+	if len(rest) != 0 {
+		t.Fatalf("want EOF, got extra bytes %q", rest)
+	}
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (s *Holder) connCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.conns)
+}
+
+func TestHolderOpenEcho(t *testing.T) {
+	env := newHolderTestEnv(t)
+	dest := startUpstream(t, func(c *net.TCPConn) {
+		defer c.Close()
+		_, _ = io.Copy(c, c)
+		// The actor half-closed; the upstream can still answer.
+		_, _ = c.Write([]byte("bye"))
+		_ = c.CloseWrite()
+	})
+
+	conn := env.do(t, env.actorCA.actorCert(t, holderTestActor), holderOpOpen, "c1", dest)
+	wantHolderStatus(t, conn, http.StatusOK)
+	if _, err := conn.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if got := readN(t, conn, 5); got != "hello" {
+		t.Fatalf("echo = %q, want hello", got)
+	}
+
+	// Real close: a data conn EOF while not parked half-closes the upstream.
+	if err := conn.tls.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if got := readN(t, conn, 3); got != "bye" {
+		t.Fatalf("after half-close got %q, want bye", got)
+	}
+	wantEOF(t, conn)
+	eventually(t, "the connection to be released", func() bool { return env.holder.connCount() == 0 })
+}
+
+func TestHolderParkResumeAttach(t *testing.T) {
+	env := newHolderTestEnv(t)
+	env.client.resumeFailures.Store(2)
+
+	sendPart2 := make(chan struct{})
+	upstreamGot := make(chan string, 2)
+	dest := startUpstream(t, func(c *net.TCPConn) {
+		defer c.Close()
+		buf := make([]byte, 3)
+		if _, err := io.ReadFull(c, buf); err != nil {
+			return
+		}
+		upstreamGot <- string(buf)
+		_, _ = c.Write([]byte("part1"))
+		<-sendPart2
+		_, _ = c.Write([]byte("part2"))
+		buf = make([]byte, 4)
+		if _, err := io.ReadFull(c, buf); err != nil {
+			return
+		}
+		upstreamGot <- string(buf)
+		_, _ = c.Write([]byte("part3"))
+	})
+
+	oldConn := env.do(t, env.actorCA.actorCert(t, holderTestActor), holderOpOpen, "c1", dest)
+	wantHolderStatus(t, oldConn, http.StatusOK)
+	if _, err := oldConn.Write([]byte("req")); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-upstreamGot; got != "req" {
+		t.Fatalf("upstream got %q, want req", got)
+	}
+	if got := readN(t, oldConn, 5); got != "part1" {
+		t.Fatalf("got %q, want part1", got)
+	}
+
+	// The actor is SUSPENDING during the checkpoint; park must not need it
+	// placed on a worker.
+	env.client.setState(ateapi.ActorState_ACTOR_STATE_SUSPENDING)
+	park := env.do(t, env.actorCA.actorCert(t, holderTestActor), holderOpPark, "c1", dest, holderUpOffsetHeader, "3")
+	wantHolderStatus(t, park, http.StatusOK)
+	if got := park.resp.Header.Get(holderDownOffsetHeader); got != "5" {
+		t.Fatalf("park Down-Offset = %q, want 5", got)
+	}
+	_ = oldConn.tls.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := oldConn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("old data conn read = %v, want closed by the holder", err)
+	}
+
+	// Nothing pending: no resume.
+	time.Sleep(100 * time.Millisecond)
+	if n := env.client.resumeCalls.Load(); n != 0 {
+		t.Fatalf("ResumeActor called %d times before any upstream byte", n)
+	}
+
+	// The upstream answers while parked: Aborted twice, then OK.
+	close(sendPart2)
+	eventually(t, "three ResumeActor calls", func() bool { return env.client.resumeCalls.Load() == 3 })
+	env.client.mu.Lock()
+	for _, ref := range env.client.resumed {
+		if ref != holderTestActor {
+			t.Errorf("resumed %v, want %v", ref, holderTestActor)
+		}
+	}
+	env.client.mu.Unlock()
+
+	// The restored atunnel on another worker has a new certificate. Its actor
+	// socket accepted 3 of the 5 bytes of part1 before the freeze.
+	env.client.setState(ateapi.ActorState_ACTOR_STATE_RESUMING)
+	conn := env.do(t, env.actorCA.actorCert(t, holderTestActor), holderOpAttach, "c1", dest, offsets(3, 3)...)
+	wantHolderStatus(t, conn, http.StatusOK)
+	if got := conn.resp.Header.Get(holderUpOffsetHeader); got != "3" {
+		t.Fatalf("attach Up-Offset = %q, want 3", got)
+	}
+	if got := readN(t, conn, 7); got != "t1part2" {
+		t.Fatalf("replay = %q, want t1part2", got)
+	}
+	_ = conn.tls.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if n, err := conn.Read(make([]byte, 1)); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("read after replay = %d, %v; want nothing more yet", n, err)
+	}
+	_ = conn.tls.SetReadDeadline(time.Time{})
+
+	// Live both ways.
+	if _, err := conn.Write([]byte("more")); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-upstreamGot; got != "more" {
+		t.Fatalf("upstream got %q, want more", got)
+	}
+	if got := readN(t, conn, 5); got != "part3" {
+		t.Fatalf("got %q, want part3", got)
+	}
+	// Upstream close: EOF once everything is written.
+	wantEOF(t, conn)
+	if n := env.client.resumeCalls.Load(); n != 3 {
+		t.Fatalf("ResumeActor called %d times, want 3", n)
+	}
+}
+
+func TestHolderOffsetMismatch(t *testing.T) {
+	env := newHolderTestEnv(t)
+	got := make(chan struct{})
+	dest := startUpstream(t, func(c *net.TCPConn) {
+		defer c.Close()
+		if _, err := io.ReadFull(c, make([]byte, 3)); err == nil {
+			close(got)
+		}
+		_, _ = io.Copy(io.Discard, c)
+	})
+	cert := env.actorCA.actorCert(t, holderTestActor)
+	open := env.do(t, cert, holderOpOpen, "c1", dest)
+	wantHolderStatus(t, open, http.StatusOK)
+	if _, err := open.Write([]byte("abc")); err != nil {
+		t.Fatal(err)
+	}
+	<-got
+
+	// atunnel claims more than arrived: 409 after the wait, parked anyway.
+	park := env.do(t, cert, holderOpPark, "c1", dest, holderUpOffsetHeader, "10")
+	wantHolderStatus(t, park, http.StatusConflict)
+
+	wantHolderStatus(t, env.do(t, cert, holderOpAttach, "c1", dest, offsets(0, 2)...), http.StatusConflict)
+	wantHolderStatus(t, env.do(t, cert, holderOpAttach, "c1", dest, offsets(1, 3)...), http.StatusConflict)
+	attach := env.do(t, cert, holderOpAttach, "c1", dest, offsets(0, 3)...)
+	wantHolderStatus(t, attach, http.StatusOK)
+}
+
+func TestHolderUnknownID(t *testing.T) {
+	env := newHolderTestEnv(t)
+	cert := env.actorCA.actorCert(t, holderTestActor)
+	wantHolderStatus(t, env.do(t, cert, holderOpPark, "nope", "127.0.0.1:80", holderUpOffsetHeader, "0"), http.StatusNotFound)
+	wantHolderStatus(t, env.do(t, cert, holderOpAttach, "nope", "127.0.0.1:80", offsets(0, 0)...), http.StatusNotFound)
+}
+
+func TestHolderWrongActor(t *testing.T) {
+	env := newHolderTestEnv(t)
+	dest := startUpstream(t, func(c *net.TCPConn) { _, _ = io.Copy(io.Discard, c); _ = c.Close() })
+	owner := env.actorCA.actorCert(t, holderTestActor)
+	other := env.actorCA.actorCert(t, holderOtherActor)
+
+	wantHolderStatus(t, env.do(t, owner, holderOpOpen, "c1", dest), http.StatusOK)
+	wantHolderStatus(t, env.do(t, other, holderOpPark, "c1", dest, holderUpOffsetHeader, "0"), http.StatusForbidden)
+	wantHolderStatus(t, env.do(t, owner, holderOpPark, "c1", dest, holderUpOffsetHeader, "0"), http.StatusOK)
+	wantHolderStatus(t, env.do(t, other, holderOpAttach, "c1", dest, offsets(0, 0)...), http.StatusForbidden)
+	wantHolderStatus(t, env.do(t, owner, holderOpAttach, "c1", dest, offsets(0, 0)...), http.StatusOK)
+}
+
+func TestHolderAbruptClose(t *testing.T) {
+	env := newHolderTestEnv(t)
+	upstreamEnded := make(chan struct{})
+	dest := startUpstream(t, func(c *net.TCPConn) {
+		_, _ = io.Copy(io.Discard, c)
+		close(upstreamEnded)
+		_ = c.Close()
+	})
+	conn := env.do(t, env.actorCA.actorCert(t, holderTestActor), holderOpOpen, "c1", dest)
+	wantHolderStatus(t, conn, http.StatusOK)
+
+	// A data conn error while not parked closes the upstream.
+	raw := conn.tls.NetConn().(*net.TCPConn)
+	_ = raw.SetLinger(0)
+	_ = raw.Close()
+	select {
+	case <-upstreamEnded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream was not closed")
+	}
+	eventually(t, "the connection to be released", func() bool { return env.holder.connCount() == 0 })
+}
+
+func TestHolderUpstreamEOFWhileParked(t *testing.T) {
+	env := newHolderTestEnv(t)
+	finish := make(chan struct{})
+	dest := startUpstream(t, func(c *net.TCPConn) {
+		<-finish
+		_, _ = c.Write([]byte("tail"))
+		_ = c.CloseWrite()
+		_, _ = io.Copy(io.Discard, c)
+		_ = c.Close()
+	})
+	cert := env.actorCA.actorCert(t, holderTestActor)
+	wantHolderStatus(t, env.do(t, cert, holderOpOpen, "c1", dest), http.StatusOK)
+	wantHolderStatus(t, env.do(t, cert, holderOpPark, "c1", dest, holderUpOffsetHeader, "0"), http.StatusOK)
+
+	close(finish)
+	eventually(t, "a resume", func() bool { return env.client.resumeCalls.Load() == 1 })
+
+	conn := env.do(t, cert, holderOpAttach, "c1", dest, offsets(0, 0)...)
+	wantHolderStatus(t, conn, http.StatusOK)
+	if got := readN(t, conn, 4); got != "tail" {
+		t.Fatalf("got %q, want tail", got)
+	}
+	wantEOF(t, conn)
+	if err := conn.tls.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the connection to be released", func() bool { return env.holder.connCount() == 0 })
+}
+
+func TestHolderParkedTTL(t *testing.T) {
+	env := newHolderTestEnv(t)
+	env.holder.parkedTTL = 50 * time.Millisecond
+	upstreamEnded := make(chan struct{})
+	dest := startUpstream(t, func(c *net.TCPConn) {
+		_, _ = io.Copy(io.Discard, c)
+		close(upstreamEnded)
+		_ = c.Close()
+	})
+	cert := env.actorCA.actorCert(t, holderTestActor)
+	wantHolderStatus(t, env.do(t, cert, holderOpOpen, "c1", dest), http.StatusOK)
+	wantHolderStatus(t, env.do(t, cert, holderOpPark, "c1", dest, holderUpOffsetHeader, "0"), http.StatusOK)
+	select {
+	case <-upstreamEnded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("parked upstream was not closed at the TTL")
+	}
+	wantHolderStatus(t, env.do(t, cert, holderOpAttach, "c1", dest, offsets(0, 0)...), http.StatusNotFound)
+}
+
+func TestHolderOpenRefusals(t *testing.T) {
+	env := newHolderTestEnv(t)
+	dest := startUpstream(t, func(c *net.TCPConn) { _ = c.Close() })
+	_, destPort, _ := net.SplitHostPort(dest)
+	port, _ := strconv.Atoi(destPort)
+
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := closed.Addr().String()
+	_ = closed.Close()
+
+	untrusted := newTestCA(t, "untrusted").actorCert(t, holderTestActor)
+	tests := []struct {
+		name   string
+		cert   tls.Certificate
+		state  ateapi.ActorState
+		policy *ateapi.EgressPolicy
+		dest   string
+		want   int
+	}{
+		{name: "allowed", want: http.StatusOK},
+		{name: "http rule naming a host on the port", policy: httpPolicyOnPorts(ports(int32(port)), "example.com"), want: http.StatusOK},
+		{name: "certificate from another CA", cert: untrusted, want: http.StatusForbidden},
+		{name: "actor suspended", state: ateapi.ActorState_ACTOR_STATE_SUSPENDED, want: http.StatusForbidden},
+		{name: "no rule on the port", policy: httpsPolicy("*"), want: http.StatusForbidden},
+		{name: "not an IP", dest: "example.com:80", want: http.StatusForbidden},
+		{name: "dial fails", dest: closedAddr, want: http.StatusBadGateway},
+	}
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cert := tt.cert
+			if cert.Certificate == nil {
+				cert = env.actorCA.actorCert(t, holderTestActor)
+			}
+			state := tt.state
+			if state == ateapi.ActorState_ACTOR_STATE_UNSPECIFIED {
+				state = ateapi.ActorState_ACTOR_STATE_RUNNING
+			}
+			env.client.setState(state)
+			policy := tt.policy
+			if policy == nil {
+				policy = allowAllPolicy()
+			}
+			env.client.policy.Store(policy)
+			target := tt.dest
+			if target == "" {
+				target = dest
+			}
+			wantHolderStatus(t, env.do(t, cert, holderOpOpen, "open-"+strconv.Itoa(i), target), tt.want)
+		})
+	}
+}
+
+func TestHolderResumeSingleflight(t *testing.T) {
+	env := newHolderTestEnv(t)
+	dest := startUpstream(t, func(c *net.TCPConn) { _, _ = io.Copy(io.Discard, c); _ = c.Close() })
+	wantHolderStatus(t, env.do(t, env.actorCA.actorCert(t, holderTestActor), holderOpOpen, "c1", dest), http.StatusOK)
+	env.client.resumeGate = make(chan struct{})
+	for range 5 {
+		env.holder.requestResume(holderTestActor)
+	}
+	eventually(t, "a ResumeActor call", func() bool { return env.client.resumeCalls.Load() == 1 })
+	time.Sleep(50 * time.Millisecond)
+	close(env.client.resumeGate)
+	time.Sleep(50 * time.Millisecond)
+	if n := env.client.resumeCalls.Load(); n != 1 {
+		t.Fatalf("ResumeActor called %d times, want 1", n)
+	}
+}
+
+// atunnel reports at park what reached the actor; whatever did not, including
+// the upstream's EOF, is pending and resumes the actor.
+func TestHolderParkResumesForUndeliveredDown(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		upstreamEOF bool
+		delivered   int64
+		wantResume  bool
+	}{
+		{name: "bytes atunnel dropped", delivered: 3, wantResume: true},
+		{name: "EOF atunnel dropped", upstreamEOF: true, delivered: 5, wantResume: true},
+		{name: "everything delivered", delivered: 5, wantResume: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newHolderTestEnv(t)
+			dest := startUpstream(t, func(c *net.TCPConn) {
+				_, _ = c.Write([]byte("abcde"))
+				if tc.upstreamEOF {
+					_ = c.CloseWrite()
+				}
+				_, _ = io.Copy(io.Discard, c)
+				_ = c.Close()
+			})
+			cert := env.actorCA.actorCert(t, holderTestActor)
+			conn := env.do(t, cert, holderOpOpen, "c1", dest)
+			wantHolderStatus(t, conn, http.StatusOK)
+			// The holder wrote everything to the data conn.
+			if got := readN(t, conn, 5); got != "abcde" {
+				t.Fatalf("got %q, want abcde", got)
+			}
+			if tc.upstreamEOF {
+				wantEOF(t, conn)
+			}
+
+			park := env.do(t, cert, holderOpPark, "c1", dest, offsets(tc.delivered, 0)...)
+			wantHolderStatus(t, park, http.StatusOK)
+			if got := park.resp.Header.Get(holderDownOffsetHeader); got != "5" {
+				t.Fatalf("park Down-Offset = %q, want 5", got)
+			}
+			if tc.wantResume {
+				eventually(t, "a resume", func() bool { return env.client.resumeCalls.Load() == 1 })
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+			if n := env.client.resumeCalls.Load(); n != 0 {
+				t.Fatalf("ResumeActor called %d times with nothing pending", n)
+			}
+		})
+	}
+}
+
+// A drop closes the upstream at once; nothing resumes the actor for it.
+func TestHolderDrop(t *testing.T) {
+	env := newHolderTestEnv(t)
+	upstreamEnded := make(chan struct{})
+	reply := make(chan struct{})
+	dest := startUpstream(t, func(c *net.TCPConn) {
+		<-reply
+		_, _ = c.Write([]byte("late"))
+		_, _ = io.Copy(io.Discard, c)
+		close(upstreamEnded)
+		_ = c.Close()
+	})
+	owner := env.actorCA.actorCert(t, holderTestActor)
+	wantHolderStatus(t, env.do(t, owner, holderOpOpen, "c1", dest), http.StatusOK)
+	wantHolderStatus(t, env.do(t, owner, holderOpPark, "c1", dest, offsets(0, 0)...), http.StatusOK)
+
+	wantHolderStatus(t, env.do(t, env.actorCA.actorCert(t, holderOtherActor), holderOpDrop, "c1", dest), http.StatusForbidden)
+	wantHolderStatus(t, env.do(t, owner, holderOpDrop, "c1", dest), http.StatusOK)
+	close(reply)
+	select {
+	case <-upstreamEnded:
+	case <-time.After(5 * time.Second):
+		t.Fatal("dropped upstream was not closed")
+	}
+	if n := env.holder.connCount(); n != 0 {
+		t.Fatalf("holder keeps %d connections after the drop", n)
+	}
+	wantHolderStatus(t, env.do(t, owner, holderOpAttach, "c1", dest, offsets(0, 0)...), http.StatusNotFound)
+	wantHolderStatus(t, env.do(t, owner, holderOpDrop, "c1", dest), http.StatusNotFound)
+	if n := env.client.resumeCalls.Load(); n != 0 {
+		t.Fatalf("ResumeActor called %d times for a dropped connection", n)
+	}
+}
+
+// failingListener fails its second Accept once armed is closed.
+type failingListener struct {
+	net.Listener
+	armed chan struct{}
+	calls atomic.Int32
+}
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	if l.calls.Add(1) == 2 {
+		<-l.armed
+		return nil, &net.OpError{Op: "accept", Net: "tcp", Err: syscall.EMFILE}
+	}
+	return l.Listener.Accept()
+}
+
+// A failed Accept neither stops the holder nor drops held connections.
+func TestHolderSurvivesAcceptError(t *testing.T) {
+	lis := &failingListener{armed: make(chan struct{})}
+	env := newHolderTestEnvWithListener(t, func(l net.Listener) net.Listener {
+		lis.Listener = l
+		return lis
+	})
+	dest := startUpstream(t, func(c *net.TCPConn) { _, _ = io.Copy(c, c); _ = c.Close() })
+	cert := env.actorCA.actorCert(t, holderTestActor)
+	held := env.do(t, cert, holderOpOpen, "c1", dest)
+	wantHolderStatus(t, held, http.StatusOK)
+
+	close(lis.armed)
+	eventually(t, "the failed Accept", func() bool { return lis.calls.Load() >= 3 })
+
+	wantHolderStatus(t, env.do(t, cert, holderOpOpen, "c2", dest), http.StatusOK)
+	if _, err := held.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	if got := readN(t, held, 4); got != "ping" {
+		t.Fatalf("held connection echoed %q, want ping", got)
+	}
+}

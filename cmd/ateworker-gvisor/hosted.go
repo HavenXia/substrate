@@ -58,6 +58,10 @@ type hostedActor struct {
 	memoryBytes int64
 	// memory kills the sandbox once it is stuck at its memory.high.
 	memory cgroup.MemoryGuard
+	// POC: holdEgress is set when the template opts into ATE_POC_HOLD_EGRESS.
+	// Checkpoint requests carry no env, so it is kept here. Set and read
+	// under the actor's lock.
+	holdEgress bool
 }
 
 // admitActor reserves capacity before network setup. An actor that is already

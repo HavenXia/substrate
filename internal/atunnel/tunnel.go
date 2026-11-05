@@ -184,10 +184,15 @@ func serve(ctx context.Context, name, address string, serveFn func(context.Conte
 	return nil
 }
 
+// POC: the egress holder listens on this port of the gateway host.
+const holderPort = "15443"
+
 // ActorEgress is an actor's tunneled egress, ready to activate.
 type ActorEgress struct {
 	// client presents the actor certificate to the remote egress gateway.
 	client *egress.Client
+	// holder, in hold mode, relays the actor's connections instead of client.
+	holder *egress.HolderClient
 	// certificateSource owns the actor key and renews its certificate via atelet.
 	certificateSource *egress.BrokerCertificateSource
 	expiresAt         time.Time
@@ -196,6 +201,13 @@ type ActorEgress struct {
 // PrepareEgress mints the actor's certificate and builds its gateway client. A
 // nil gateway means the actor has no tunneled egress and yields a nil result.
 func (t *Tunnel) PrepareEgress(ctx context.Context, actor resources.ActorAttribution, gateway *ateworkerpb.EgressGateway) (*ActorEgress, error) {
+	return t.PrepareEgressHold(ctx, actor, gateway, false)
+}
+
+// PrepareEgressHold is PrepareEgress. POC: with hold, the actor's connections go
+// through the egress holder on the gateway host, so Egress.Freeze can park
+// them across a checkpoint.
+func (t *Tunnel) PrepareEgressHold(ctx context.Context, actor resources.ActorAttribution, gateway *ateworkerpb.EgressGateway, hold bool) (*ActorEgress, error) {
 	if gateway == nil {
 		return nil, nil
 	}
@@ -233,7 +245,19 @@ func (t *Tunnel) PrepareEgress(ctx context.Context, actor resources.ActorAttribu
 	if err != nil {
 		return nil, fmt.Errorf("while configuring actor egress client: %w", err)
 	}
-	return &ActorEgress{client: gatewayClient, certificateSource: certificateSource, expiresAt: expiresAt}, nil
+	var holder *egress.HolderClient
+	if hold {
+		holder, err = egress.NewHolderClient(egress.HolderConfig{
+			Address:              net.JoinHostPort(serverName, holderPort),
+			ServerName:           serverName,
+			TrustBundlePath:      t.cfg.EgressTrustBundle,
+			GetClientCertificate: certificateSource.GetClientCertificate,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("while configuring actor egress holder client: %w", err)
+		}
+	}
+	return &ActorEgress{client: gatewayClient, holder: holder, certificateSource: certificateSource, expiresAt: expiresAt}, nil
 }
 
 // ActivateEgress starts tunneling the actor's outbound traffic. Call it before
@@ -243,7 +267,7 @@ func (t *Tunnel) ActivateEgress(actor resources.ActorAttribution, actorEgress *A
 	if actorEgress == nil {
 		return nil
 	}
-	if err := t.Egress.Activate(actor.UID, actorEgress.client, actorEgress.certificateSource, actorEgress.expiresAt); err != nil {
+	if err := t.Egress.ActivateWithHolder(actor.UID, actorEgress.client, actorEgress.holder, actorEgress.certificateSource, actorEgress.expiresAt); err != nil {
 		return fmt.Errorf("while activating actor egress: %w", err)
 	}
 	return nil

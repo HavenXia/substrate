@@ -62,6 +62,12 @@ type activation struct {
 	certificateSource actorCertificateSource
 	expiresAt         time.Time
 
+	// POC: holder is set in hold mode. conns tracks its open connections;
+	// frozen refuses new ones after Freeze.
+	holder *HolderClient
+	conns  map[string]*holdConn
+	frozen bool
+
 	// ctx scopes certificate renewal and every tunnel opened by this activation. wg
 	// lets Deactivate wait until both renewal and tunnel forwarding have exited.
 	ctx    context.Context
@@ -143,6 +149,12 @@ func (e *Proxy) serve(ctx context.Context, listener net.Listener, active *activa
 
 // Activate enables the actor's egress and certificate renewal until deactivation.
 func (e *Proxy) Activate(actorUID string, dialer tunnelDialer, certificateSource actorCertificateSource, expiresAt time.Time) error {
+	return e.ActivateWithHolder(actorUID, dialer, nil, certificateSource, expiresAt)
+}
+
+// ActivateWithHolder is Activate; a non-nil holder sends every new actor
+// connection to the egress holder instead of dialer.
+func (e *Proxy) ActivateWithHolder(actorUID string, dialer tunnelDialer, holder *HolderClient, certificateSource actorCertificateSource, expiresAt time.Time) error {
 	if actorUID == "" {
 		return fmt.Errorf("egress: actor UID is required")
 	}
@@ -162,6 +174,7 @@ func (e *Proxy) Activate(actorUID string, dialer tunnelDialer, certificateSource
 		return fmt.Errorf("egress: actor %s already has active egress", actorUID)
 	}
 	active.dialer = dialer
+	active.holder = holder
 	active.certificateSource = certificateSource
 	active.expiresAt = expiresAt
 	active.wg.Add(1)
@@ -305,6 +318,27 @@ func (e *Proxy) handle(downstream net.Conn, active *activation) {
 		slog.DebugContext(active.ctx, "atunnel dropped an egress connection: actor has no valid certificate",
 			slog.String("actorUID", active.actorUID))
 		_ = downstream.Close()
+		return
+	}
+	if active.frozen {
+		e.mu.Unlock()
+		slog.DebugContext(active.ctx, "atunnel dropped an egress connection: actor egress is frozen",
+			slog.String("actorUID", active.actorUID))
+		_ = downstream.Close()
+		return
+	}
+	if active.holder != nil {
+		tcpConn, ok := downstream.(*net.TCPConn)
+		if !ok {
+			e.mu.Unlock()
+			slog.WarnContext(active.ctx, "atunnel dropped an egress connection: hold mode needs a TCP connection",
+				slog.String("actorUID", active.actorUID), slog.String("type", fmt.Sprintf("%T", downstream)))
+			_ = downstream.Close()
+			return
+		}
+		active.wg.Add(1)
+		e.mu.Unlock()
+		go e.openHold(active, tcpConn)
 		return
 	}
 	active.wg.Add(1)

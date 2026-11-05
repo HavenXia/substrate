@@ -696,7 +696,8 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	//   * Correct runsc version is downloaded and placed on disk.
 	//   * The OCI bundles of the application containers are set up.
 
-	egress, err := s.tunnel.PrepareEgress(ctx, workerstats.ActorAttributionFromRequest(req), req.GetEgressGateway())
+	holdEgress := holdEgressRequested(req.GetSpec())
+	egress, err := s.tunnel.PrepareEgressHold(ctx, workerstats.ActorAttributionFromRequest(req), req.GetEgressGateway(), holdEgress)
 	if err != nil {
 		return nil, err
 	}
@@ -704,6 +705,10 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	hosted, err := s.hostActor(ctx, attribution, req.GetActorDirs(), sizing.FromLimits(req.GetResources().GetLimits()).MemoryBytes)
 	if err != nil {
 		return nil, err
+	}
+	hosted.holdEgress = holdEgress
+	if holdEgress {
+		slog.InfoContext(ctx, "egress-handoff: actor egress runs in hold mode", slog.String("actorUID", req.GetActorUid()))
 	}
 	rcmd := &runsc{
 		path:           req.GetRunscPath(),
@@ -847,6 +852,26 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 			phaselog.CheckpointDurationKey, err, timing.phases())
 	}()
 
+	// POC: a MEMORY checkpoint of a hold-mode actor hands its egress
+	// connections over instead of closing them in Deactivate.
+	var handoff *frozenEgress
+	if h := s.lookupActor(req.GetActorUid()); h != nil && h.holdEgress && fidelity == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+		s.actorsMu.RLock()
+		network := h.network
+		s.actorsMu.RUnlock()
+		if network != nil {
+			handoff = freezeEgress(ctx, s.tunnel.Egress, req.GetActorUid(), network.Network.GatewayNetNS)
+		}
+	}
+	if handoff != nil {
+		defer func() {
+			if err != nil {
+				handoff.abort(ctx)
+			}
+			handoff.release()
+		}()
+	}
+
 	if err := s.tunnel.Deactivate(ctx, attribution); err != nil {
 		return nil, err
 	}
@@ -964,6 +989,11 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 				if err := sandbox.waitGone(sandboxExitTimeout); err != nil {
 					slog.WarnContext(ctx, "Sandbox did not go away after checkpoint", slog.Any("err", err))
 				}
+			}
+			// POC: before terminate unhosts the actor, and before the listing
+			// below picks up the handoff file.
+			if handoff != nil {
+				handoff.dump(ctx, checkpointPath)
 			}
 			timing.checkpoint = lap(&tLast)
 			return nil
@@ -1174,7 +1204,8 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	//   * The OCI bundles of the application containers are set up.
 	//   * Checkpoint downloaded and placed on disk
 
-	egress, err := s.tunnel.PrepareEgress(ctx, attribution, req.GetEgressGateway())
+	holdEgress := holdEgressRequested(req.GetSpec())
+	egress, err := s.tunnel.PrepareEgressHold(ctx, attribution, req.GetEgressGateway(), holdEgress)
 	timing.egressPrepare = lap(&tLast)
 	if err != nil {
 		return nil, err
@@ -1183,6 +1214,11 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	timing.netSetup = lap(&tLast)
 	if err != nil {
 		return nil, err
+	}
+	hosted.holdEgress = holdEgress
+	if holdEgress {
+		slog.InfoContext(ctx, "egress-handoff: actor egress runs in hold mode",
+			slog.String("actorUID", req.GetActorUid()), slog.String("fidelity", fidelity.String()))
 	}
 	rcmd := &runsc{
 		path:           req.GetRunscPath(),
@@ -1228,6 +1264,26 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	restoreArgs, err := fsRestoreArgs(checkpointDir, fidelity)
 	if err != nil {
 		return nil, err
+	}
+	// POC: recreate handed-off egress sockets before runsc create, while the
+	// new gateway namespace has nothing that could answer for them. Only a
+	// MEMORY restore brings back the actor's side of these connections.
+	var handoff *restoredEgress
+	if holdEgress && egress != nil {
+		if fidelity == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+			handoff = restoreEgress(ctx, attribution.UID, hosted.network.Network.GatewayNetNS, checkpointDir)
+		} else {
+			slog.InfoContext(ctx, "egress-handoff: not a MEMORY restore; ignoring any handoff file",
+				slog.String("actorUID", attribution.UID), slog.String("fidelity", fidelity.String()))
+		}
+	}
+	if handoff != nil {
+		// Runs ahead of the cleanup above, which removes the namespace.
+		defer func() {
+			if retErr != nil {
+				handoff.close(ctx)
+			}
+		}()
 	}
 
 	// Attribute the sandbox's runsc CLI output to the actor.
@@ -1304,6 +1360,12 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 				return nil, fmt.Errorf("while restoring %q application container: %w", ac.GetName(), err)
 			}
 		}
+	}
+
+	// POC: the sandbox owns the actor's side again; let the handed-off
+	// connections through and resume relaying them.
+	if handoff != nil {
+		handoff.adopt(ctx, s.tunnel.Egress)
 	}
 
 	// Block until every wakeup-probe-enabled container reports 200.

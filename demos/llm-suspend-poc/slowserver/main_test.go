@@ -1,0 +1,178 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// syncBuffer collects log output written from server goroutines.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func captureLog(t *testing.T) *syncBuffer {
+	t.Helper()
+	buf := &syncBuffer{}
+	log.SetOutput(buf)
+	t.Cleanup(func() { log.SetOutput(io.Discard) })
+	return buf
+}
+
+func TestSlowAnswersAfterDelayWithVerifiablePayload(t *testing.T) {
+	logs := captureLog(t)
+	srv := httptest.NewServer(newMux())
+	defer srv.Close()
+
+	start := time.Now()
+	resp, err := http.Get(srv.URL + "/slow?sec=0.3&bytes=1000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed < 300*time.Millisecond {
+		t.Errorf("answered after %s, want >= 300ms", elapsed)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+
+	headLine, payload, ok := bytes.Cut(body, []byte("\n"))
+	if !ok {
+		t.Fatalf("no head line in %q", body)
+	}
+	var head slowHead
+	if err := json.Unmarshal(headLine, &head); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(payload)
+	if head.Kind != "slow" || head.Bytes != 1000 || len(payload) != 1000 || head.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Errorf("head %+v does not describe the %d-byte payload", head, len(payload))
+	}
+	if !bytes.Equal(payload, makePayload(1000)) {
+		t.Error("payload is not the deterministic one")
+	}
+	if got := resp.Header.Get("X-Payload-Sha256"); got != head.SHA256 {
+		t.Errorf("X-Payload-Sha256 %q, want %q", got, head.SHA256)
+	}
+	if !strings.Contains(logs.String(), "req start id=") {
+		t.Errorf("no request start line in log:\n%s", logs)
+	}
+	waitFor(t, logs, " status=200 bytes=")
+}
+
+func TestSlowLogsClientThatWentAway(t *testing.T) {
+	logs := captureLog(t)
+	srv := httptest.NewServer(newMux())
+	defer srv.Close()
+
+	client := &http.Client{Timeout: 200 * time.Millisecond}
+	if _, err := client.Get(srv.URL + "/slow?sec=5"); err == nil {
+		t.Fatal("call with a 200ms timeout to a 5s endpoint succeeded")
+	}
+	waitFor(t, logs, "client went away after")
+}
+
+func TestStreamFlushesEachLineAndEndsWithSummary(t *testing.T) {
+	captureLog(t)
+	srv := httptest.NewServer(newMux())
+	defer srv.Close()
+
+	start := time.Now()
+	resp, err := http.Get(srv.URL + "/stream?sec=0.6&every=0.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	var raw bytes.Buffer
+	var lines []streamLine
+	var arrived []time.Duration
+	r := bufio.NewReader(resp.Body)
+	for {
+		b, err := r.ReadBytes('\n')
+		if len(b) > 0 {
+			arrived = append(arrived, time.Since(start))
+			var l streamLine
+			if err := json.Unmarshal(b, &l); err != nil {
+				t.Fatalf("line %q: %v", b, err)
+			}
+			if l.Kind != "summary" {
+				raw.Write(b)
+			}
+			lines = append(lines, l)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// start, 3 lines, summary
+	if len(lines) != 5 {
+		t.Fatalf("got %d lines, want 5: %+v", len(lines), lines)
+	}
+	if arrived[0] > 150*time.Millisecond || arrived[1] > 400*time.Millisecond {
+		t.Errorf("lines were not flushed as written: arrival times %v", arrived)
+	}
+	sum := lines[4]
+	want := sha256.Sum256(raw.Bytes())
+	if sum.Kind != "summary" || sum.Lines != 4 || sum.SHA256 != hex.EncodeToString(want[:]) {
+		t.Errorf("summary %+v does not match the 4 lines before it", sum)
+	}
+}
+
+func waitFor(t *testing.T, logs *syncBuffer, substr string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(logs.String(), substr) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Errorf("log never contained %q:\n%s", substr, logs)
+}

@@ -179,6 +179,12 @@ type routerConfig struct {
 	// the cache.
 	EgressPolicyCacheTTL time.Duration
 
+	// HolderListenAddr is where the egress holder listens. Empty disables it.
+	// POC: egress mode only.
+	HolderListenAddr string
+	// HolderServingCert is the credential bundle the egress holder serves.
+	HolderServingCert string
+
 	// CredentialProvider configures egress credential injection on the MITM leg.
 	// Only the egress gateway sets it, and only when injection is enabled: a
 	// CredentialProvider with no Addresses leaves the injector disabled, so a

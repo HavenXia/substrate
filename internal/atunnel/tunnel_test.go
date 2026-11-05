@@ -17,16 +17,21 @@
 package atunnel
 
 import (
+	"bufio"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"flag"
+	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,6 +39,7 @@ import (
 	"time"
 
 	"github.com/spf13/pflag"
+	"go.ate.dev/substrate/internal/atunnel/egress"
 	"go.ate.dev/substrate/internal/egresspolicy"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/internal/resources"
@@ -345,4 +351,150 @@ func TestActivateAndDeactivate(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "while activating actor ingress") {
 		t.Fatalf("ActivateIngress with no actor reference = %v, want an ingress error", err)
 	}
+}
+
+// In hold mode the actor's connections go to the holder on the gateway host,
+// with the gateway's server name and trust bundle and the actor certificate.
+func TestPrepareEgressHoldUsesHolder(t *testing.T) {
+	cfg, ca := testConfigAndCA(t)
+	tunnel := startTunnel(t, cfg)
+	serveAtelet(t, ca, cfg.BrokerIdentity)
+	ctx := context.Background()
+	gateway := &ateworkerpb.EgressGateway{Address: "localhost:443"}
+
+	plain, err := tunnel.PrepareEgress(ctx, testActor, gateway)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tunnel.ActivateEgress(testActor, plain); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tunnel.Egress.Freeze(ctx, testActor.UID); err == nil {
+		t.Error("Freeze of egress prepared without hold succeeded")
+	}
+	if err := tunnel.Deactivate(ctx, testActor); err != nil {
+		t.Fatal(err)
+	}
+
+	type holderRequest struct {
+		serverName string
+		peerURIs   []*url.URL
+		req        *http.Request
+	}
+	requests := make(chan holderRequest, 1)
+	serveTestHolder(t, ca, "127.0.0.1:15443", func(conn *tls.Conn) {
+		req, err := http.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			t.Errorf("reading holder request: %v", err)
+			return
+		}
+		state := conn.ConnectionState()
+		requests <- holderRequest{serverName: state.ServerName, peerURIs: state.PeerCertificates[0].URIs, req: req}
+		_, _ = io.WriteString(conn, "HTTP/1.1 404 Not Found\r\n\r\n")
+	})
+
+	held, err := tunnel.PrepareEgressHold(ctx, testActor, gateway, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tunnel.ActivateEgress(testActor, held); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tunnel.Deactivate(ctx, testActor) })
+	if frozen, err := tunnel.Egress.Freeze(ctx, testActor.UID); err != nil || len(frozen) != 0 {
+		t.Fatalf("Freeze in hold mode = %v, %v; want no conns", frozen, err)
+	}
+	if err := tunnel.Deactivate(ctx, testActor); err != nil {
+		t.Fatal(err)
+	}
+	if err := tunnel.ActivateEgress(testActor, held); err != nil {
+		t.Fatal(err)
+	}
+
+	// Adopt reaches the holder, which does not know the conn.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lis.Close()
+	actorSide, err := net.Dial("tcp", lis.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer actorSide.Close()
+	atunnelSide, err := lis.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = tunnel.Egress.Adopt(testActor.UID, []egress.AdoptedConn{{
+		ID: "00112233445566778899aabbccddeeff", Destination: "192.0.2.10:80",
+		Conn: atunnelSide.(*net.TCPConn), UpSent: 5, DownWritten: 7,
+	}})
+	if err == nil {
+		t.Fatal("Adopt of a conn unknown to the holder succeeded")
+	}
+	var got holderRequest
+	select {
+	case got = <-requests:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the holder got no request")
+	}
+	if got.serverName != "localhost" {
+		t.Errorf("holder server name = %q, want localhost", got.serverName)
+	}
+	if len(got.peerURIs) != 1 || got.peerURIs[0].String() != "spiffe://substrate-actor.local/worker-for-actor/space/actor" {
+		t.Errorf("holder client identity = %v, want the actor certificate", got.peerURIs)
+	}
+	if got.req.Method != http.MethodConnect || got.req.Host != "192.0.2.10:80" ||
+		got.req.Header.Get("Ate-Holder-Op") != "attach" ||
+		got.req.Header.Get("Ate-Conn-Id") != "00112233445566778899aabbccddeeff" ||
+		got.req.Header.Get("Ate-Down-Offset") != "7" || got.req.Header.Get("Ate-Up-Offset") != "5" {
+		t.Errorf("holder request = %s %s %v", got.req.Method, got.req.Host, got.req.Header)
+	}
+}
+
+// serveTestHolder serves mTLS on address with a localhost certificate from ca
+// and passes each connection to handle.
+func serveTestHolder(t *testing.T, ca testCA, address string, handle func(*tls.Conn)) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		DNSNames:     []string{"localhost"},
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, ca.cert, &key.PublicKey, ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientCAs := x509.NewCertPool()
+	clientCAs.AddCert(ca.cert)
+	lis, err := tls.Listen("tcp", address, &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    clientCAs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lis.Close() })
+	go func() {
+		for {
+			conn, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				handle(conn.(*tls.Conn))
+			}()
+		}
+	}()
 }

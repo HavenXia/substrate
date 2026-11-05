@@ -257,6 +257,10 @@ func (s *RouterServer) Run(ctx context.Context) error {
 
 		egressHandler := egress.New(s.apiClient, loadActorIdentityRoots, s.cfg.EgressPolicyCacheTTL, providers)
 		handlers[egressHandler.Direction()] = egressHandler
+
+		if s.cfg.HolderListenAddr != "" {
+			s.startHolder(ctx, g, egressHandler)
+		}
 	}
 
 	if s.extprocSrv == nil {
@@ -366,6 +370,25 @@ func (s *RouterServer) Run(ctx context.Context) error {
 	<-drainDone
 	slog.InfoContext(ctx, "Shutdown complete")
 	return err
+}
+
+// startHolder runs the egress holder. Its failures are logged and never stop
+// the router, so ext_proc keeps serving.
+// POC: hold-mode actors only.
+func (s *RouterServer) startHolder(ctx context.Context, g *errgroup.Group, handler *egress.Handler) {
+	holder := egress.NewHolder(handler, s.cfg.HolderServingCert)
+	lis, err := net.Listen("tcp", s.cfg.HolderListenAddr)
+	if err != nil {
+		slog.ErrorContext(ctx, "egress holder disabled: listen failed", slog.String("address", s.cfg.HolderListenAddr), slog.Any("err", err))
+		return
+	}
+	g.Go(func() error {
+		defer lis.Close()
+		if err := holder.Serve(ctx, lis); err != nil {
+			slog.ErrorContext(ctx, "egress holder stopped", slog.Any("err", err))
+		}
+		return nil
+	})
 }
 
 // setOtlpCollector points Envoy's tracer at the configured collector, and

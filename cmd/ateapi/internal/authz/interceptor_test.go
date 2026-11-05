@@ -688,12 +688,13 @@ func TestUnaryServerInterceptor_SystemPrincipals(t *testing.T) {
 		{"controller cannot resume actor", mtls(controllerID), resume, codes.PermissionDenied},
 		{"controller cannot list atespaces", mtls(controllerID), listAtespaces, codes.PermissionDenied},
 
-		// atenet-egress reads actors and their egress policies.
+		// atenet-egress reads actors and their egress policies, and resumes
+		// actors whose held egress connections got a reply.
 		{"egress gateway gets actor", mtls(egressID), getActor, codes.OK},
 		{"egress gateway gets egress policy", mtls(egressID), getEgress, codes.OK},
 		{"egress gateway cannot update egress policy", mtls(egressID), updateEgress, codes.PermissionDenied},
 		{"egress gateway cannot delete actor", mtls(egressID), deleteActor, codes.PermissionDenied},
-		{"egress gateway cannot resume actor", mtls(egressID), resume, codes.PermissionDenied},
+		{"egress gateway resumes actor", mtls(egressID), resume, codes.OK},
 		{"egress gateway lists actors", mtls(egressID), listAllActors, codes.OK},
 		{"egress gateway cannot get worker", mtls(egressID), getWorker, codes.PermissionDenied},
 		{"egress gateway mints actor JWT", mtls(egressID), mintJWT, codes.OK},

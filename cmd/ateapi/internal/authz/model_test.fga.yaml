@@ -395,7 +395,7 @@ tests:
           can_get: false
           can_resume: false
           can_delete: false
-      - user: user:sys-egress # atenet-egress reads actors and egress policies
+      - user: user:sys-egress # atenet-egress reads actors and egress policies, and resumes actors with held egress
         object: actor:runner-1
         assertions:
           can_get: true
@@ -406,7 +406,7 @@ tests:
           can_create_egress_policy: false
           can_update_egress_policy: false
           can_delete_egress_policy: false
-          can_resume: false
+          can_resume: true
       - user: user:sys-egress # lists actors as its ateapi health check
         object: global:root
         assertions:

@@ -1,0 +1,233 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package egress
+
+// POC: client for the egress holder, which keeps an actor's upstream
+// connections open while the actor is checkpointed.
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"time"
+)
+
+// Holder protocol headers. All offsets count bytes since op=open.
+const (
+	holderOpHeader         = "Ate-Holder-Op"
+	holderConnIDHeader     = "Ate-Conn-Id"
+	holderUpOffsetHeader   = "Ate-Up-Offset"
+	holderDownOffsetHeader = "Ate-Down-Offset"
+
+	holderOpOpen   = "open"
+	holderOpPark   = "park"
+	holderOpAttach = "attach"
+	holderOpDrop   = "drop"
+
+	// holderExchangeTimeout bounds one request/response exchange when the
+	// caller's context has no deadline. The holder may wait 5s before it
+	// answers park.
+	holderExchangeTimeout = 15 * time.Second
+	// holderDropTimeout bounds the best-effort drop after a failed park.
+	holderDropTimeout = 5 * time.Second
+)
+
+// HolderConfig configures a HolderClient.
+type HolderConfig struct {
+	Address, ServerName, TrustBundlePath string
+	GetClientCertificate                 func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
+}
+
+// HolderClient talks to the egress holder: one TLS connection per request.
+type HolderClient struct {
+	address     string
+	tlsConfig   *tls.Config
+	dialContext dialFunc
+}
+
+// NewHolderClient creates a holder client and validates its TLS material.
+func NewHolderClient(cfg HolderConfig) (*HolderClient, error) {
+	if _, _, err := net.SplitHostPort(cfg.Address); err != nil {
+		return nil, fmt.Errorf("egress: invalid holder address %q: %w", cfg.Address, err)
+	}
+	if cfg.ServerName == "" {
+		return nil, fmt.Errorf("egress: holder server name is required")
+	}
+	if cfg.GetClientCertificate == nil {
+		return nil, fmt.Errorf("egress: client certificate source is required")
+	}
+	if cfg.TrustBundlePath == "" {
+		return nil, fmt.Errorf("egress: trust bundle path is required")
+	}
+	trustPEM, err := os.ReadFile(cfg.TrustBundlePath)
+	if err != nil {
+		return nil, fmt.Errorf("egress: reading trust bundle: %w", err)
+	}
+	rootCAs := x509.NewCertPool()
+	if !rootCAs.AppendCertsFromPEM(trustPEM) {
+		return nil, fmt.Errorf("egress: trust bundle %q contains no certificates", cfg.TrustBundlePath)
+	}
+	return &HolderClient{
+		address:     cfg.Address,
+		dialContext: (&net.Dialer{}).DialContext,
+		tlsConfig: &tls.Config{
+			MinVersion:           tls.VersionTLS12,
+			RootCAs:              rootCAs,
+			ServerName:           cfg.ServerName,
+			GetClientCertificate: cfg.GetClientCertificate,
+			NextProtos:           []string{"http/1.1"},
+		},
+	}, nil
+}
+
+// newConnID returns a random 128-bit hex connection ID.
+func newConnID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// open asks the holder to dial destination and returns the data connection.
+func (h *HolderClient) open(ctx context.Context, id, destination string) (net.Conn, error) {
+	conn, _, err := h.exchange(ctx, holderOpOpen, id, destination, nil, true)
+	return conn, err
+}
+
+// park asks the holder to keep the upstream open without a data connection.
+// downWritten tells the holder which down bytes, and whether the upstream's
+// EOF, never reached the actor, so it resumes the actor for them. It returns
+// the holder's down offset, which is at least the bytes the actor socket
+// accepted.
+func (h *HolderClient) park(ctx context.Context, id, destination string, upSent, downWritten int64) (int64, error) {
+	_, resp, err := h.exchange(ctx, holderOpPark, id, destination, map[string]string{
+		holderUpOffsetHeader:   strconv.FormatInt(upSent, 10),
+		holderDownOffsetHeader: strconv.FormatInt(downWritten, 10),
+	}, false)
+	if err != nil {
+		return 0, err
+	}
+	return offsetHeader(resp, holderDownOffsetHeader)
+}
+
+// attach reconnects to a parked connection. The holder replays down bytes from
+// downWritten; its up offset must equal upSent.
+func (h *HolderClient) attach(ctx context.Context, id, destination string, downWritten, upSent int64) (net.Conn, error) {
+	conn, resp, err := h.exchange(ctx, holderOpAttach, id, destination, map[string]string{
+		holderDownOffsetHeader: strconv.FormatInt(downWritten, 10),
+		holderUpOffsetHeader:   strconv.FormatInt(upSent, 10),
+	}, true)
+	if err != nil {
+		return nil, err
+	}
+	holderUp, err := offsetHeader(resp, holderUpOffsetHeader)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if holderUp != upSent {
+		_ = conn.Close()
+		return nil, fmt.Errorf("egress: holder received %d up bytes, atunnel sent %d", holderUp, upSent)
+	}
+	return conn, nil
+}
+
+// drop tells the holder a frozen connection will not be handed off, so it
+// closes the upstream.
+func (h *HolderClient) drop(ctx context.Context, id, destination string) error {
+	_, _, err := h.exchange(ctx, holderOpDrop, id, destination, nil, false)
+	return err
+}
+
+// exchange sends one holder request. With keep, a 200 leaves the connection
+// open as the data connection; otherwise it is closed.
+func (h *HolderClient) exchange(ctx context.Context, op, id, destination string, headers map[string]string, keep bool) (net.Conn, *http.Response, error) {
+	if err := validateDestination(destination); err != nil {
+		return nil, nil, err
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, holderExchangeTimeout)
+		defer cancel()
+	}
+	rawConn, err := h.dialContext(ctx, "tcp", h.address)
+	if err != nil {
+		return nil, nil, fmt.Errorf("egress: connecting to egress holder: %w", err)
+	}
+	tlsConn := tls.Client(rawConn, h.tlsConfig)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = rawConn.Close()
+		return nil, nil, fmt.Errorf("%w: holder: %w", ErrGatewayHandshake, err)
+	}
+	deadline, _ := ctx.Deadline()
+	_ = tlsConn.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = tlsConn.SetDeadline(time.Unix(1, 0)) })
+	defer stop()
+
+	req := &http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Host: destination},
+		Host:   destination,
+		Header: http.Header{},
+	}
+	req.Header.Set(holderOpHeader, op)
+	req.Header.Set(holderConnIDHeader, id)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	if err := req.Write(tlsConn); err != nil {
+		_ = tlsConn.Close()
+		return nil, nil, fmt.Errorf("egress: holder %s: writing request: %w", op, err)
+	}
+	reader := bufio.NewReader(tlsConn)
+	resp, err := http.ReadResponse(reader, req)
+	if err != nil {
+		_ = tlsConn.Close()
+		return nil, nil, fmt.Errorf("egress: holder %s: reading response: %w", op, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		_ = tlsConn.Close()
+		return nil, nil, fmt.Errorf("egress: holder %s %s: %w", op, id, newConnectRejectedError(resp, body))
+	}
+	if !keep {
+		_ = tlsConn.Close()
+		return nil, resp, nil
+	}
+	if !stop() {
+		_ = tlsConn.Close()
+		return nil, nil, fmt.Errorf("egress: holder %s: %w", op, ctx.Err())
+	}
+	_ = tlsConn.SetDeadline(time.Time{})
+	return &bufferedConn{Conn: tlsConn, reader: reader}, resp, nil
+}
+
+func offsetHeader(resp *http.Response, name string) (int64, error) {
+	v := resp.Header.Get(name)
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("egress: holder sent invalid %s %q", name, v)
+	}
+	return n, nil
+}

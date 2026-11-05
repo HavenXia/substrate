@@ -170,8 +170,9 @@ type actor
     # mints them; an editor holding one could impersonate the actor.
     define can_mint_actor_jwt: egress_gateway from parent_atespace
 
-    # Data Plane Ingress: Routers (or editors) can resume
-    define can_resume: [user] or editor from parent_atespace or ingress_router from parent_atespace
+    # Data Plane Ingress: Routers (or editors) can resume.
+    # POC: the egress gateway resumes an actor whose held egress connection got a reply.
+    define can_resume: [user] or editor from parent_atespace or ingress_router from parent_atespace or egress_gateway from parent_atespace
 
     # Lifecycle Operations
     define can_suspend: [user] or editor from parent_atespace
