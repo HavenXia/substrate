@@ -28,6 +28,9 @@
 //	TLS_CA_FILE   PEM roots to trust instead of the system ones
 //	BALLAST_MB    allocate and fill this many MiB at start (default 0), to
 //	              grow the memory snapshot
+//	KEEPALIVE     1: keep one idle connection in the pool after a call, and
+//	              log when a call reuses it and when it closes; default: a
+//	              fresh connection per call
 //
 // GET :8000/status returns the current or last call, and the whole round
 // when CONCURRENCY > 1, as JSON; GET :8000/healthz is the wakeup probe.
@@ -62,6 +65,8 @@ const (
 	heartbeatInterval = 2 * time.Second
 	// POC: bodies up to this size are kept in memory and verified.
 	maxVerifyBytes = 64 << 20
+	// With KEEPALIVE=1 the client never closes the idle connection first.
+	keepAliveIdleTimeout = 24 * time.Hour
 )
 
 func main() {
@@ -92,14 +97,15 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	keepAlive := os.Getenv("KEEPALIVE") == "1"
 
 	if ballastMB > 0 {
 		fillBallast(ballastMB, log.Default())
 	}
-	w := newWaiter(target, tlsConfig, log.Default())
-	log.Printf("llmwaiter start target=%s startDelay=%s interval=%s concurrency=%d ballastMB=%d tlsInsecure=%t tlsCAFile=%q ATE_POC_HOLD_EGRESS=%q",
+	w := newWaiter(target, tlsConfig, keepAlive, log.Default())
+	log.Printf("llmwaiter start target=%s startDelay=%s interval=%s concurrency=%d ballastMB=%d tlsInsecure=%t tlsCAFile=%q keepAlive=%t ATE_POC_HOLD_EGRESS=%q ATE_POC_WAKE=%q",
 		target, startDelay, interval, concurrency, ballastMB, tlsConfig != nil && tlsConfig.InsecureSkipVerify,
-		os.Getenv("TLS_CA_FILE"), os.Getenv("ATE_POC_HOLD_EGRESS"))
+		os.Getenv("TLS_CA_FILE"), keepAlive, os.Getenv("ATE_POC_HOLD_EGRESS"), os.Getenv("ATE_POC_WAKE"))
 
 	go w.heartbeat(heartbeatInterval)
 	go func() {
@@ -197,24 +203,78 @@ func residentSet() string {
 }
 
 // newClient returns a client that never gives up on a call: no overall
-// timeout, no response-header timeout, and a fresh connection per call.
-// tlsConfig nil means the default verification against the system roots.
-func newClient(tlsConfig *tls.Config) *http.Client {
-	return &http.Client{
-		Transport: &http.Transport{
-			Proxy: nil,
-			// Same dialer as http.DefaultTransport: the timeout covers only the
-			// connect, and TCP keepalive stays on as in an unmodified workload.
-			DialContext: (&net.Dialer{
-				Timeout:   30 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			TLSClientConfig:    tlsConfig,
-			DisableKeepAlives:  true,
-			DisableCompression: true,
-			ForceAttemptHTTP2:  false,
-		},
+// timeout and no response-header timeout. It opens a fresh connection per
+// call, or with keepAlive keeps one idle connection per host and logs how it
+// is reused and closed. tlsConfig nil means the default verification against
+// the system roots.
+func newClient(tlsConfig *tls.Config, keepAlive bool, logger *log.Logger) *http.Client {
+	// Same dialer as http.DefaultTransport: the timeout covers only the
+	// connect, and TCP keepalive stays on as in an unmodified workload.
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
 	}
+	transport := &http.Transport{
+		Proxy:              nil,
+		DialContext:        dialer.DialContext,
+		TLSClientConfig:    tlsConfig,
+		DisableKeepAlives:  !keepAlive,
+		DisableCompression: true,
+		ForceAttemptHTTP2:  false,
+	}
+	if keepAlive {
+		transport.MaxIdleConnsPerHost = 1
+		transport.IdleConnTimeout = keepAliveIdleTimeout
+		transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			c, err := dialer.DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			return newTrackedConn(c, logger), nil
+		}
+	}
+	return &http.Client{Transport: transport}
+}
+
+// trackedConn logs how a pooled connection ends: a Read error is the peer
+// closing or resetting it, a Close first is the client dropping it.
+type trackedConn struct {
+	net.Conn
+	log      *log.Logger
+	lastRead atomic.Int64 // wall clock, unix nanoseconds
+	once     sync.Once
+}
+
+func newTrackedConn(c net.Conn, logger *log.Logger) *trackedConn {
+	tc := &trackedConn{Conn: c, log: logger}
+	tc.lastRead.Store(time.Now().UnixNano())
+	return tc
+}
+
+func (c *trackedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.lastRead.Store(time.Now().UnixNano())
+	}
+	if err != nil {
+		c.ended("peer", err)
+	}
+	return n, err
+}
+
+func (c *trackedConn) Close() error {
+	c.ended("client", nil)
+	return c.Conn.Close()
+}
+
+// ended logs the first end only. sinceLastRead is wall time, so it includes
+// time the sandbox spent checkpointed.
+func (c *trackedConn) ended(by string, err error) {
+	c.once.Do(func() {
+		since := time.Duration(time.Now().UnixNano() - c.lastRead.Load()).Round(time.Millisecond)
+		c.log.Printf("pool conn closed local=%s remote=%s by=%s err=%v sinceLastRead=%s",
+			c.LocalAddr(), c.RemoteAddr(), by, err, since)
+	})
 }
 
 // result is one call, as served by /status.
@@ -234,9 +294,10 @@ type result struct {
 }
 
 type waiter struct {
-	client *http.Client
-	url    string
-	log    *log.Logger
+	client    *http.Client
+	url       string
+	keepAlive bool
+	log       *log.Logger
 
 	heartbeats atomic.Int64
 
@@ -246,8 +307,8 @@ type waiter struct {
 	results map[int]*result // by seq: the latest round's calls
 }
 
-func newWaiter(url string, tlsConfig *tls.Config, logger *log.Logger) *waiter {
-	return &waiter{client: newClient(tlsConfig), url: url, log: logger, results: map[int]*result{}}
+func newWaiter(url string, tlsConfig *tls.Config, keepAlive bool, logger *log.Logger) *waiter {
+	return &waiter{client: newClient(tlsConfig, keepAlive, logger), url: url, keepAlive: keepAlive, log: logger, results: map[int]*result{}}
 }
 
 func (w *waiter) heartbeat(every time.Duration) {
@@ -342,6 +403,10 @@ func (w *waiter) call(ctx context.Context) result {
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
 			w.log.Printf("call conn seq=%d local=%s remote=%s", seq, info.Conn.LocalAddr(), info.Conn.RemoteAddr())
+			if w.keepAlive && info.Reused {
+				w.log.Printf("pool conn reused seq=%d local=%s remote=%s idleTime=%s",
+					seq, info.Conn.LocalAddr(), info.Conn.RemoteAddr(), info.IdleTime.Round(time.Millisecond))
+			}
 		},
 		// The peer certificate hash matches slowserver's certSHA256 when TLS
 		// is end to end, with nothing terminating it on the way.

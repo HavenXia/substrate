@@ -29,6 +29,8 @@ Environment:
   START_DELAY         seconds before the call (default 10)
   TIMEOUT             SDK timeout in seconds (default 3600)
   MAX_RETRIES         SDK retries (default 0, so a broken call shows as one)
+  TLS_INSECURE        1 skips the certificate check, for slowserver's
+                      self-signed HTTPS certificate
 
 GET :8000/status returns the call as JSON; GET :8000/healthz is the wakeup
 probe.
@@ -199,15 +201,18 @@ def main():
     if os.environ.get("PING_EVERY"):
         headers["x-poc-ping-every"] = os.environ["PING_EVERY"]
 
+    tls_insecure = os.environ.get("TLS_INSECURE") == "1"
     client = anthropic.Anthropic(
         base_url=base_url,
         api_key=os.environ.get("ANTHROPIC_API_KEY") or "dummy",
         timeout=timeout,
         max_retries=max_retries,
+        http_client=anthropic.DefaultHttpxClient(verify=False) if tls_insecure else None,
     )
     log(
         f"sdkclient start anthropic={anthropic.__version__} baseURL={base_url} startDelay={start_delay}s "
-        f"timeout={timeout}s maxRetries={max_retries} ATE_POC_HOLD_EGRESS={os.environ.get('ATE_POC_HOLD_EGRESS', '')!r}"
+        f"timeout={timeout}s maxRetries={max_retries} tlsInsecure={tls_insecure} ATE_POC_HOLD_EGRESS={os.environ.get('ATE_POC_HOLD_EGRESS', '')!r} "
+        f"ATE_POC_WAKE={os.environ.get('ATE_POC_WAKE', '')!r}"
     )
 
     threading.Thread(target=heartbeat, daemon=True).start()

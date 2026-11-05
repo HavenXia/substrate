@@ -23,6 +23,9 @@
 //
 // The same handlers are served over HTTP on --listen and over HTTPS on
 // --listen-tls, with a self-signed certificate generated at startup.
+//
+// Environment: IDLE_TIMEOUT (a Go duration or seconds; default 0, none)
+// closes keep-alive connections that stay idle that long, on both listeners.
 package main
 
 import (
@@ -38,10 +41,12 @@ import (
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -58,6 +63,10 @@ func main() {
 	flag.Parse()
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds | log.LUTC)
 	log.SetOutput(os.Stdout)
+	idleTimeout, err := idleTimeoutEnv()
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	mux := newMux()
 	if *listenTLS != "" {
@@ -65,23 +74,67 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		tlsSrv := &http.Server{
-			Addr:              *listenTLS,
-			Handler:           mux,
-			ReadHeaderTimeout: 10 * time.Second,
-			TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert.tls}},
-		}
+		tlsSrv := newServer(*listenTLS, mux, idleTimeout)
+		tlsSrv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert.tls}}
 		log.Printf("slowserver https listening on %s certSHA256=%s hosts=%s", *listenTLS, cert.sha256, *tlsHosts)
 		go func() { log.Fatal(tlsSrv.ListenAndServeTLS("", "")) }()
 	}
 
-	srv := &http.Server{
-		Addr:              *listen,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	log.Printf("slowserver listening on %s", *listen)
+	srv := newServer(*listen, mux, idleTimeout)
+	log.Printf("slowserver listening on %s idleTimeout=%s", *listen, idleTimeout)
 	log.Fatal(srv.ListenAndServe())
+}
+
+// idleTimeoutEnv parses IDLE_TIMEOUT: a Go duration, or a bare number of
+// seconds.
+func idleTimeoutEnv() (time.Duration, error) {
+	v := os.Getenv("IDLE_TIMEOUT")
+	if v == "" {
+		return 0, nil
+	}
+	if s, err := strconv.ParseFloat(v, 64); err == nil && s >= 0 && !math.IsInf(s, 0) {
+		return seconds(s), nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("IDLE_TIMEOUT=%q: want a non-negative duration or number of seconds", v)
+	}
+	return d, nil
+}
+
+// newServer serves h on addr. idleTimeout > 0 closes keep-alive connections
+// idle that long and logs each close of an idle connection.
+func newServer(addr string, h http.Handler, idleTimeout time.Duration) *http.Server {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       idleTimeout,
+	}
+	if idleTimeout > 0 {
+		srv.ConnState = logIdleCloses(idleTimeout)
+	}
+	return srv
+}
+
+// logIdleCloses returns a ConnState hook that logs a connection closed while
+// idle, by the idle timeout or by the client.
+func logIdleCloses(idleTimeout time.Duration) func(net.Conn, http.ConnState) {
+	var mu sync.Mutex
+	idleSince := map[net.Conn]time.Time{}
+	return func(c net.Conn, state http.ConnState) {
+		mu.Lock()
+		defer mu.Unlock()
+		if state == http.StateIdle {
+			idleSince[c] = time.Now()
+			return
+		}
+		if since, ok := idleSince[c]; ok && state == http.StateClosed {
+			log.Printf("conn closed while idle remote=%s idle=%s idleTimeout=%s",
+				c.RemoteAddr(), time.Since(since).Round(time.Millisecond), idleTimeout)
+		}
+		delete(idleSince, c)
+	}
 }
 
 func newMux() http.Handler {

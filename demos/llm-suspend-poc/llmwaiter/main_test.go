@@ -53,7 +53,7 @@ func (b *syncBuffer) String() string {
 
 func testWaiter(url string) (*waiter, *syncBuffer) {
 	logs := &syncBuffer{}
-	return newWaiter(url, nil, log.New(logs, "", 0)), logs
+	return newWaiter(url, nil, false, log.New(logs, "", 0)), logs
 }
 
 // slowBody builds a body in slowserver's /slow format.
@@ -278,7 +278,7 @@ func TestTLSTargets(t *testing.T) {
 				t.Fatal(err)
 			}
 			logs := &syncBuffer{}
-			got := newWaiter(srv.URL, cfg, log.New(logs, "", 0)).call(context.Background())
+			got := newWaiter(srv.URL, cfg, false, log.New(logs, "", 0)).call(context.Background())
 			if tc.wantErr != "" {
 				if !strings.Contains(got.Error, tc.wantErr) {
 					t.Errorf("error %q, want one about the %s", got.Error, tc.wantErr)
@@ -292,6 +292,39 @@ func TestTLSTargets(t *testing.T) {
 				t.Errorf("log missing %q:\n%s", want, logs)
 			}
 		})
+	}
+}
+
+// KEEPALIVE=1: the second call reuses the pooled connection, and the server
+// closing it at its idle timeout is logged once.
+func TestKeepAliveReusesPooledConnAndLogsServerClose(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write(slowBody([]byte("x"), ""))
+	}))
+	srv.Config.IdleTimeout = 300 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+
+	logs := &syncBuffer{}
+	w := newWaiter(srv.URL, nil, true, log.New(logs, "", 0))
+	for range 2 {
+		if got := w.call(context.Background()); got.Verify != "ok" {
+			t.Fatalf("result %+v, want verify ok", got)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(logs.String(), "pool conn closed") && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	out := logs.String()
+	for _, want := range []string{"pool conn reused seq=2 local=127.0.0.1:", "pool conn closed local=127.0.0.1:", " by=peer err=EOF sinceLastRead="} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "pool conn reused seq=1") || strings.Count(out, "pool conn closed") != 1 {
+		t.Errorf("want one new connection, reused once and closed once:\n%s", out)
 	}
 }
 

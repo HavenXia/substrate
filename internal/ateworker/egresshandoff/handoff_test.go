@@ -50,6 +50,19 @@ func TestRequested(t *testing.T) {
 	}
 }
 
+func TestWake(t *testing.T) {
+	spec := &ateworkerpb.WorkloadSpec{Containers: []*ateworkerpb.Container{
+		{ContainerSpec: &ateworkerpb.ContainerSpec{Env: []string{"ATE_POC_HOLD_EGRESS=1"}}},
+		{ContainerSpec: &ateworkerpb.ContainerSpec{Env: []string{"ATE_POC_WAKE_X=first-byte", "ATE_POC_WAKE=response-end"}}},
+	}}
+	if got := Wake(spec); got != "response-end" {
+		t.Errorf("Wake = %q, want response-end", got)
+	}
+	if got := Wake(&ateworkerpb.WorkloadSpec{}); got != "" {
+		t.Errorf("Wake with no env = %q, want empty", got)
+	}
+}
+
 func TestHandoffFile(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := readFile(dir); !errors.Is(err, os.ErrNotExist) {

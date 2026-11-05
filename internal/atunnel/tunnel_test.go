@@ -26,6 +26,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"io"
 	"math/big"
@@ -35,6 +36,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -393,7 +395,10 @@ func TestPrepareEgressHoldUsesHolder(t *testing.T) {
 		_, _ = io.WriteString(conn, "HTTP/1.1 404 Not Found\r\n\r\n")
 	})
 
-	held, err := tunnel.PrepareEgressHold(ctx, testActor, gateway, true)
+	if _, err := tunnel.PrepareEgressHold(ctx, testActor, gateway, HoldOptions{Hold: true, Wake: "on-ping"}); err == nil {
+		t.Fatal("PrepareEgressHold with an unknown wake mode succeeded")
+	}
+	held, err := tunnel.PrepareEgressHold(ctx, testActor, gateway, HoldOptions{Hold: true, Wake: egress.HolderWakeResponseEnd})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,6 +437,11 @@ func TestPrepareEgressHoldUsesHolder(t *testing.T) {
 	}})
 	if err == nil {
 		t.Fatal("Adopt of a conn unknown to the holder succeeded")
+	}
+	// The actor sees a reset, not an EOF.
+	_ = actorSide.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := actorSide.Read(make([]byte, 1)); !errors.Is(err, syscall.ECONNRESET) {
+		t.Errorf("actor read after a failed Adopt = %v, want a reset", err)
 	}
 	var got holderRequest
 	select {

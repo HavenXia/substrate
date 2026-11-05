@@ -22,7 +22,8 @@
 #                         llmwaiter; sdk: docker buildx sdkclient; all (the
 #                         default): both. Digests go to $STATE_DIR/images.env.
 #   deploy-server         apply slowserver (namespace poc-target, Deployment
-#                         and Service "slow", HTTP on 80 and HTTPS on 443)
+#                         and Service "slow", HTTP on 80 and HTTPS on 443),
+#                         and the same as "slow-idle" with IDLE_TIMEOUT
 #   create [kind...]      atespace, one template per kind with a fresh
 #                         version suffix, actor poc-<kind> with an
 #                         allow-all-HTTP egress policy; nothing is resumed.
@@ -30,8 +31,14 @@
 #                           base     = slow stream control
 #                           extra    = https concurrent ballast256 sdk
 #                           ballast1024 (needs deploy-big-pool)
+#                           wake     = idle-keepalive sdk-plain
+#                                      sdk-plain-response-end
+#                                      stream-response-end slow-response-end
 #                           microvm  = microvm-slow microvm-stream
 #                                      microvm-control microvm-sdk
+#                           microvm-sdk-plain
+#                           microvm-sdk-plain-response-end
+#                           microvm-idle-keepalive
 #   render <kind>         print the template create would use for kind
 #   state <actor>         state, worker pod, node, uid, template
 #   logs <actor> [flags]  kubectl ate logs actor (default flags: -f)
@@ -54,6 +61,8 @@
 #                 /slow?sec=, /stream?sec=, the SDK's think time
 #   EVERY         /stream line interval (default 5)
 #   PING_EVERY    SSE ping interval for the sdk kinds (default 5; 0 = none)
+#   IDLE_TIMEOUT  slow-idle's keep-alive idle timeout for deploy-server
+#                 (default 20s)
 #   ATESPACE      default poc
 #   TARGET_HOST   default: the slow Service's cluster IP
 #   VERSION       template name suffix (default MMDD-HHMMSS)
@@ -77,6 +86,7 @@ ATESPACE=${ATESPACE:-poc}
 SEC=${SEC:-60}
 EVERY=${EVERY:-5}
 PING_EVERY=${PING_EVERY:-5}
+IDLE_TIMEOUT=${IDLE_TIMEOUT:-20s}
 # /bin/ is gitignored, so nothing here gets snapshotted. One state dir per
 # cluster; kind-kind keeps the path round 1 used.
 if [[ -z "${STATE_DIR:-}" ]]; then
@@ -87,10 +97,12 @@ IMAGES_ENV="$STATE_DIR/images.env"
 KATE_BIN=${KATE_BIN:-$ROOT/bin/kubectl-ate}
 TARGET_NS=poc-target
 TARGET_SVC=slow
+IDLE_SVC=slow-idle
 BIG_NS=poc-big
 BIG_POOL=big
 BASE_KINDS="slow stream control"
 EXTRA_KINDS="https concurrent ballast256 sdk"
+WAKE_KINDS="idle-keepalive sdk-plain sdk-plain-response-end stream-response-end slow-response-end"
 MICROVM_KINDS="microvm-slow microvm-stream microvm-control microvm-sdk"
 
 ALLOW_ALL_HTTP='rules:
@@ -190,11 +202,19 @@ cmd_build() {
 cmd_deploy_server() {
   load_images
   [[ -n "$SERVER_IMAGE" ]] || die "no SERVER_IMAGE in $IMAGES_ENV; run: $0 build go"
-  render "$HERE/slowserver.yaml.tmpl" IMAGE="$SERVER_IMAGE" | k apply -f -
+  check_seconds_or_duration IDLE_TIMEOUT "$IDLE_TIMEOUT"
+  # Render both first, so a bad one applies nothing.
+  local slow idle ip
+  slow=$(render "$HERE/slowserver.yaml.tmpl" NAME="$TARGET_SVC" IDLE_TIMEOUT=0 IMAGE="$SERVER_IMAGE")
+  idle=$(render "$HERE/slowserver.yaml.tmpl" NAME="$IDLE_SVC" IDLE_TIMEOUT="$IDLE_TIMEOUT" IMAGE="$SERVER_IMAGE")
+  k apply -f - <<<"$slow"
+  k apply -f - <<<"$idle"
   k -n "$TARGET_NS" rollout status "deploy/$TARGET_SVC" --timeout=180s
-  local ip
+  k -n "$TARGET_NS" rollout status "deploy/$IDLE_SVC" --timeout=180s
   ip=$(k -n "$TARGET_NS" get svc "$TARGET_SVC" -o jsonpath='{.spec.clusterIP}')
   echo "slowserver at http://$ip/ and https://$ip/"
+  ip=$(k -n "$TARGET_NS" get svc "$IDLE_SVC" -o jsonpath='{.spec.clusterIP}')
+  echo "slowserver with IDLE_TIMEOUT=$IDLE_TIMEOUT at http://$ip/ ($IDLE_SVC.$TARGET_NS.svc.cluster.local)"
 }
 
 # not_found <stderr text>: whether a kubectl-ate error was NotFound.
@@ -232,6 +252,7 @@ expand_kinds() {
     case "$a" in
       base) printf '%s\n' $BASE_KINDS ;;
       extra) printf '%s\n' $EXTRA_KINDS ;;
+      wake) printf '%s\n' $WAKE_KINDS ;;
       microvm) printf '%s\n' $MICROVM_KINDS ;;
       *) printf '%s\n' "$a" ;;
     esac
@@ -265,6 +286,10 @@ target_host() {
 }
 
 check_seconds() { [[ "$2" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "$1=$2: want a number of seconds"; }
+
+check_seconds_or_duration() {
+  [[ "$2" =~ ^[0-9]+([.][0-9]+)?(ms|s|m|h)?$ ]] || die "$1=$2: want seconds or a duration like 20s"
+}
 
 # check_kinds <kind>...: die on an unknown kind or a bad SEC, EVERY or
 # PING_EVERY before anything is written.

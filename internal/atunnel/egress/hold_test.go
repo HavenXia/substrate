@@ -582,6 +582,18 @@ func expectEOF(t *testing.T, conn net.Conn, what string) {
 	}
 }
 
+// expectReset fails unless reading conn reports a TCP reset.
+func expectReset(t *testing.T, conn net.Conn, what string) {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	n, err := conn.Read(make([]byte, 1))
+	if n != 0 || !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("%s: read = %d, %v; want a reset", what, n, err)
+	}
+}
+
 func TestHoldEgressRequestResponseAndClose(t *testing.T) {
 	env := newHoldTestEnv(t)
 	proxy, listener := env.startProxy(t)
@@ -782,15 +794,6 @@ func TestHoldEgressFreezeAndAdopt(t *testing.T) {
 	_ = fc.Conn.Close()
 
 	proxy2, _ := env.startProxy(t)
-	// A mismatched up offset is refused and the socket closed.
-	badSocket, badApp := socketPair(t)
-	if err := proxy2.Adopt(testActorUID, []AdoptedConn{{
-		ID: fc.ID, Destination: fc.Destination, Conn: badSocket, UpSent: fc.UpSent - 1, DownWritten: fc.DownWritten,
-	}}); err == nil {
-		t.Fatal("Adopt with a wrong up offset succeeded")
-	}
-	expectEOF(t, badApp, "socket of a failed Adopt")
-
 	socket2, app2 := socketPair(t)
 	if _, err := socket2.Write(sentUnacked); err != nil {
 		t.Fatal(err)
@@ -978,7 +981,45 @@ func TestFreezeSkipsHalfClosedConn(t *testing.T) {
 	if last := ops[len(ops)-1]; last.op != holderOpDrop || last.id != id || last.status != http.StatusOK {
 		t.Fatalf("last holder op = %+v, want a drop of %s", last, id)
 	}
-	expectEOF(t, app, "actor after Freeze")
+	expectReset(t, app, "actor after Freeze")
+}
+
+// An attach the holder refuses resets the socket, so the actor does not take
+// an EOF for the end of the response, and drops the parked conn, so it does
+// not wake the actor later.
+func TestAdoptRefusedDropsParkedConn(t *testing.T) {
+	env := newHoldTestEnv(t)
+	proxy1, listener := env.startProxy(t)
+	app := dialActor(t, listener.Addr().String())
+	if _, err := app.Write([]byte("req")); err != nil {
+		t.Fatal(err)
+	}
+	readExactly(t, env.acceptUpstream(t), 3)
+	frozen, err := proxy1.Freeze(context.Background(), testActorUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(frozen) != 1 {
+		t.Fatalf("Freeze returned %d conns, want 1", len(frozen))
+	}
+	fc := frozen[0]
+	_ = fc.Conn.Close()
+
+	proxy2, _ := env.startProxy(t)
+	socket, actorSide := socketPair(t)
+	if err := proxy2.Adopt(testActorUID, []AdoptedConn{{
+		ID: fc.ID, Destination: fc.Destination, Conn: socket, UpSent: fc.UpSent - 1, DownWritten: fc.DownWritten,
+	}}); err == nil {
+		t.Fatal("Adopt with a wrong up offset succeeded")
+	}
+	expectReset(t, actorSide, "socket of a failed Adopt")
+	ops := env.holder.opsSnapshot()
+	if attach := ops[len(ops)-2]; attach.op != holderOpAttach || attach.status != http.StatusConflict {
+		t.Fatalf("holder op = %+v, want a refused attach", attach)
+	}
+	if last := ops[len(ops)-1]; last.op != holderOpDrop || last.id != fc.ID || last.status != http.StatusOK {
+		t.Fatalf("last holder op = %+v, want a drop of %s", last, fc.ID)
+	}
 }
 
 // One conn stuck writing to the holder does not cost the others their park.
@@ -1067,6 +1108,42 @@ func TestAdoptGivesUpOnAGoneReplicaQuickly(t *testing.T) {
 		t.Errorf("Adopt took %v", elapsed)
 	}
 	for _, app := range apps {
-		expectEOF(t, app, "socket of a failed Adopt")
+		expectReset(t, app, "socket of a failed Adopt")
+	}
+}
+
+// The wake mode goes to the holder on open, and only a known one is accepted.
+func TestHolderClientSendsWakeMode(t *testing.T) {
+	env := newHoldTestEnv(t)
+	cfg := HolderConfig{
+		Address:              env.holder.addr,
+		ServerName:           "egress.test",
+		TrustBundlePath:      env.trustPath,
+		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return &env.actorCert, nil },
+	}
+	for _, wake := range []string{"", HolderWakeFirstByte, HolderWakeResponseEnd} {
+		cfg.Wake = wake
+		holder, err := NewHolderClient(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, _, err := holder.open(context.Background(), newConnID(), holdTestDestination)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.Close()
+		env.acceptUpstream(t)
+		ops := env.holder.opsSnapshot()
+		got, sent := ops[len(ops)-1].header[http.CanonicalHeaderKey(holderWakeHeader)]
+		if wake == "" && sent {
+			t.Errorf("open without a wake mode sent %s %q", holderWakeHeader, got)
+		}
+		if wake != "" && (len(got) != 1 || got[0] != wake) {
+			t.Errorf("open sent %s %q, want %q", holderWakeHeader, got, wake)
+		}
+	}
+	cfg.Wake = "on-ping"
+	if _, err := NewHolderClient(cfg); err == nil {
+		t.Error("NewHolderClient accepted an unknown wake mode")
 	}
 }

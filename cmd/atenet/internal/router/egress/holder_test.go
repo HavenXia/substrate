@@ -567,18 +567,19 @@ func TestHolderAbruptClose(t *testing.T) {
 	eventually(t, "the connection to be released", func() bool { return env.holder.connCount() == 0 })
 }
 
-// An upstream that ends while parked resumes the actor. Attach replays every
-// byte, then the EOF.
+// An upstream that replies and ends while parked resumes the actor; one that
+// ends with no new byte does not. Attach replays every byte, then the EOF.
 func TestHolderUpstreamEOFWhileParked(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		reply string
 		// fullClose closes the socket, as a server does after a Connection:
 		// close response; otherwise the upstream half-closes.
-		fullClose bool
+		fullClose  bool
+		wantResume int32
 	}{
-		{name: "half-close after a reply", reply: "tail"},
-		{name: "close after a Connection: close reply", reply: "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok", fullClose: true},
+		{name: "half-close after a reply", reply: "tail", wantResume: 1},
+		{name: "close after a Connection: close reply", reply: "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok", fullClose: true, wantResume: 1},
 		{name: "close before any byte", fullClose: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -605,7 +606,17 @@ func TestHolderUpstreamEOFWhileParked(t *testing.T) {
 			wantHolderStatus(t, env.do(t, cert, holderOpPark, "c1", dest, holderUpOffsetHeader, "3"), http.StatusOK)
 
 			close(finish)
-			eventually(t, "a resume", func() bool { return env.client.resumeCalls.Load() == 1 })
+			if tc.wantResume > 0 {
+				eventually(t, "a resume", func() bool { return env.client.resumeCalls.Load() == tc.wantResume })
+			} else {
+				c := heldConnFor(t, env.holder, "c1")
+				eventually(t, "the upstream EOF", func() bool {
+					c.mu.Lock()
+					defer c.mu.Unlock()
+					return c.upstreamDone
+				})
+				noResume(t, env, 0, "a bare EOF")
+			}
 
 			conn := env.do(t, cert, holderOpAttach, "c1", dest, offsets(0, 3)...)
 			wantHolderStatus(t, conn, http.StatusOK)
@@ -618,30 +629,54 @@ func TestHolderUpstreamEOFWhileParked(t *testing.T) {
 				t.Fatal(err)
 			}
 			eventually(t, "the connection to be released", func() bool { return env.holder.connCount() == 0 })
-			if n := env.client.resumeCalls.Load(); n != 1 {
-				t.Fatalf("ResumeActor called %d times, want 1", n)
+			if n := env.client.resumeCalls.Load(); n != tc.wantResume {
+				t.Fatalf("ResumeActor called %d times, want %d", n, tc.wantResume)
 			}
 		})
 	}
 }
 
+// A parked conn closes at the TTL. If the actor may still wait on it, the
+// actor is resumed, and its attach fails.
 func TestHolderParkedTTL(t *testing.T) {
-	env := newHolderTestEnvWith(t, HolderConfig{ParkedTTL: 50 * time.Millisecond}, nil)
-	upstreamEnded := make(chan struct{})
-	dest := startUpstream(t, func(c *net.TCPConn) {
-		_, _ = io.Copy(io.Discard, c)
-		close(upstreamEnded)
-		_ = c.Close()
-	})
-	cert := env.actorCA.actorCert(t, holderTestActor)
-	wantHolderStatus(t, env.do(t, cert, holderOpOpen, "c1", dest), http.StatusOK)
-	wantHolderStatus(t, env.do(t, cert, holderOpPark, "c1", dest, holderUpOffsetHeader, "0"), http.StatusOK)
-	select {
-	case <-upstreamEnded:
-	case <-time.After(5 * time.Second):
-		t.Fatal("parked upstream was not closed at the TTL")
+	for _, tc := range []struct {
+		name       string
+		req        string
+		wantResume int32
+	}{
+		{name: "idle"},
+		{name: "request in flight", req: "GET /slow HTTP/1.1\r\nHost: up\r\n\r\n", wantResume: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newHolderTestEnvWith(t, HolderConfig{ParkedTTL: 50 * time.Millisecond}, nil)
+			upstreamEnded := make(chan struct{})
+			dest := startUpstream(t, func(c *net.TCPConn) {
+				_, _ = io.Copy(io.Discard, c)
+				close(upstreamEnded)
+				_ = c.Close()
+			})
+			cert := env.actorCA.actorCert(t, holderTestActor)
+			open := env.do(t, cert, holderOpOpen, "c1", dest)
+			wantHolderStatus(t, open, http.StatusOK)
+			if tc.req != "" {
+				if _, err := io.WriteString(open, tc.req); err != nil {
+					t.Fatal(err)
+				}
+			}
+			up := int64(len(tc.req))
+			wantHolderStatus(t, env.do(t, cert, holderOpPark, "c1", dest, holderUpOffsetHeader, strconv.FormatInt(up, 10)), http.StatusOK)
+			select {
+			case <-upstreamEnded:
+			case <-time.After(5 * time.Second):
+				t.Fatal("parked upstream was not closed at the TTL")
+			}
+			if tc.wantResume > 0 {
+				eventually(t, "a resume", func() bool { return env.client.resumeCalls.Load() == tc.wantResume })
+			}
+			noResume(t, env, tc.wantResume, "after the TTL")
+			wantHolderStatus(t, env.do(t, cert, holderOpAttach, "c1", dest, offsets(0, up)...), http.StatusNotFound)
+		})
 	}
-	wantHolderStatus(t, env.do(t, cert, holderOpAttach, "c1", dest, offsets(0, 0)...), http.StatusNotFound)
 }
 
 func TestHolderOpenRefusals(t *testing.T) {
@@ -792,8 +827,8 @@ func TestHolderResumeBackoff(t *testing.T) {
 	}
 }
 
-// atunnel reports at park what reached the actor; whatever did not, including
-// the upstream's EOF, is pending and resumes the actor.
+// atunnel reports at park what reached the actor; bytes that did not resume
+// the actor. An EOF alone waits for the next attach.
 func TestHolderParkResumesForUndeliveredDown(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -802,7 +837,7 @@ func TestHolderParkResumesForUndeliveredDown(t *testing.T) {
 		wantResume  bool
 	}{
 		{name: "bytes atunnel dropped", delivered: 3, wantResume: true},
-		{name: "EOF atunnel dropped", upstreamEOF: true, delivered: 5, wantResume: true},
+		{name: "EOF atunnel dropped", upstreamEOF: true, delivered: 5, wantResume: false},
 		{name: "everything delivered", delivered: 5, wantResume: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -19,16 +19,21 @@ Pieces in this directory:
   below). `GET /healthz` is the readiness probe. It serves HTTP on 8080 and
   HTTPS on 8443. The HTTPS certificate is self-signed, generated at startup,
   and logged as `certSHA256=`. Every request except `/healthz` logs a start
-  and a done line.
+  and a done line. With `IDLE_TIMEOUT` set (for example `20s`), it closes
+  keep-alive connections that stay idle that long and logs
+  `conn closed while idle`.
 - `llmwaiter/`: the actor. It makes one GET to `TARGET_URL` after
   `START_DELAY` (10s), or one round every `INTERVAL` if that is set.
   `CONCURRENCY=N` makes a round N parallel calls, each on its own connection
   and with its own `seq`. For an https URL, `TLS_INSECURE=1` skips the
   certificate check and `TLS_CA_FILE` names a PEM root. `BALLAST_MB=N` fills N
-  MiB with random bytes at start and logs `ballast mb=N ... rss=`. It has no
-  timeout. It logs every chunk it receives and a heartbeat every 2 s. At the
-  end it checks the body against the sha256 the server put in it
-  (`verify=ok`). `GET :8000/status` returns the last call as JSON, and the
+  MiB with random bytes at start and logs `ballast mb=N ... rss=`.
+  `KEEPALIVE=1` keeps one idle connection in the client pool after a call,
+  instead of a fresh connection per call. It then logs `pool conn reused` when
+  a call reuses it, and `pool conn closed ... by=peer` (or `by=client`) when
+  it ends. It has no timeout. It logs every chunk it receives and a heartbeat
+  every 2 s. At the end it checks the body against the sha256 the server put
+  in it (`verify=ok`). `GET :8000/status` returns the last call as JSON, and the
   whole round when `CONCURRENCY` is more than 1.
 - `sdkclient/`: a second actor, in Python. It makes one
   `client.messages.stream(...)` call with the official `anthropic` SDK (version
@@ -38,7 +43,9 @@ Pieces in this directory:
   `verify=ok`. It logs heartbeats like llmwaiter and serves `:8000/healthz` and
   `:8000/status`. `Dockerfile` builds it on `python:3.13-slim`.
 - `slowserver.yaml.tmpl`: namespace `poc-target`, Deployment and Service
-  `slow` (port 80 to 8080, port 443 to 8443).
+  `slow` (port 80 to 8080, port 443 to 8443). `poc.sh deploy-server` also
+  renders it as `slow-idle`, with `IDLE_TIMEOUT` (default `20s`), for
+  scenario N.
 - `llmwaiter-<kind>-template.yaml.tmpl` and `sdkclient-<kind>-template.yaml.tmpl`:
   ActorTemplates, one per kind (table below). All use MEMORY snapshots with
   golden snapshots disabled. All but the control kinds set
@@ -56,9 +63,18 @@ Pieces in this directory:
 | `https` | `poc-https` | llmwaiter, `GET https://.../slow?sec=SEC` | counter | E |
 | `concurrent` | `poc-concurrent` | llmwaiter, 3 parallel `GET /slow?sec=SEC` | counter | F |
 | `sdk` | `poc-sdk` | sdkclient, thinks SEC s, pings every PING_EVERY s | counter | G |
+| `sdk-https` | `poc-sdk-https` | as `sdk`, over HTTPS (`TLS_INSECURE=1`) | counter | G |
 | `ballast256` | `poc-ballast256` | llmwaiter with 256 MiB, `GET /slow?sec=SEC` | counter (512Mi) | H |
 | `ballast1024` | `poc-ballast1024` | llmwaiter with 1 GiB, `GET /slow?sec=SEC` | poc-big (1536Mi) | H |
+| `idle-keepalive` | `poc-idle-keepalive` | llmwaiter `KEEPALIVE=1`, `GET http://slow-idle.poc-target.svc.cluster.local/slow?sec=1` | counter | N |
+| `sdk-plain` | `poc-sdk-plain` | sdkclient against `http://slow.poc-target.svc.cluster.local` | counter | P1 |
+| `sdk-plain-response-end` | `poc-sdk-plain-response-end` | as `sdk-plain`, `ATE_POC_WAKE=response-end` | counter | P2 |
+| `stream-response-end` | `poc-stream-response-end` | as `stream`, `ATE_POC_WAKE=response-end` | counter | Q |
+| `slow-response-end` | `poc-slow-response-end` | as `slow`, `ATE_POC_WAKE=response-end` | counter | R |
 | `microvm-slow`, `-stream`, `-control`, `-sdk` | `poc-microvm-...` | as `slow`, `stream`, `control`, `sdk` | counter-microvm (512Mi) | micro-VM A-D |
+| `microvm-sdk-plain` | `poc-microvm-sdk-plain` | as `sdk-plain` | counter-microvm (512Mi) | micro-VM P1 |
+| `microvm-sdk-plain-response-end` | `poc-microvm-sdk-plain-response-end` | as `sdk-plain-response-end` | counter-microvm (512Mi) | micro-VM P2 |
+| `microvm-idle-keepalive` | `poc-microvm-idle-keepalive` | as `idle-keepalive` | counter-microvm (512Mi) | micro-VM N |
 
 `SEC` defaults to 60, `EVERY` and `PING_EVERY` to 5. Set them in the
 environment of `poc.sh create`.
@@ -120,15 +136,19 @@ From the repo root:
 P=demos/llm-suspend-poc/poc.sh
 $P build           # bin/kubectl-ate, slowserver and llmwaiter via ko, sdkclient via docker buildx;
                    # digests go to bin/llm-suspend-poc/images.env
-$P deploy-server   # slowserver in poc-target
+$P deploy-server   # slowserver in poc-target: slow, and slow-idle with IDLE_TIMEOUT=20s
 $P create          # atespace poc, templates, actors poc-slow, poc-stream, poc-control
 $P create extra    # poc-https, poc-concurrent, poc-ballast256, poc-sdk
+$P create wake     # poc-idle-keepalive, poc-sdk-plain, poc-sdk-plain-response-end,
+                   # poc-stream-response-end, poc-slow-response-end
 ```
 
 `create` gives the templates a fresh version suffix. It deletes and recreates
 the actors of the kinds it is given, each with an egress policy that allows
 HTTP to any host on any port. It resumes nothing. The actors call the
-Service's cluster IP; set `TARGET_HOST` to use another host.
+Service's cluster IP; set `TARGET_HOST` to use another host. The
+`idle-keepalive` and `sdk-plain*` kinds call the Services by DNS name instead,
+so `TARGET_HOST` does not apply to them.
 
 `SEC=120 $P create slow` makes the call last 120 s without editing a template.
 `$P render <kind>` prints the template that `create` would send.
@@ -368,9 +388,13 @@ $P resume poc-sdk
 $P suspend poc-sdk
 ```
 
-slowserver sends a `ping` event every 5 s while it thinks. A ping is upstream
-data, so the holder resumes the actor at the next ping, within 5 s of the
-suspend, as in scenario C. You can suspend again after each resume.
+slowserver sends a `ping` event every 5 s while it thinks. The call is plain
+HTTP, so the holder treats each ping as housekeeping and does not wake the
+actor, as in scenario P1. The actor stays suspended until the first text delta.
+
+`$P create sdk-https` makes the same call over HTTPS. The holder cannot read
+TLS, so it resumes the actor at the next ping, within 5 s of the suspend, as in
+scenario C. You can suspend again after each resume.
 
 sdkclient:
 
@@ -382,7 +406,7 @@ sdkclient:
 ... event seq=1 message_start id=msg_poc_000007 after=0.015s
 ... event seq=1 content_block_start after=0.016s
                                   <- suspended here
-... heartbeat n=9 wallGap=6.105s monoGap=2.001s GAP
+... heartbeat n=6 wallGap=1m0.943s monoGap=2.001s GAP
 ... delta seq=1 n=1 text='Line 01 of the slowserver reply: the quick brown fox jumps over the lazy dog.\n' after=60.004s
 ...
 ... delta seq=1 n=32 text='Line 32 of the slowserver reply: the quick brown fox jumps over the lazy dog.\n' after=61.587s
@@ -398,9 +422,10 @@ Line 01 of the slowserver reply: the quick brown fox jumps over the lazy dog.
 The SDK drops `ping` events before the program sees them, so sdkclient logs
 none. slowserver logs each one.
 
-To keep the actor suspended for the whole think, turn the pings off:
-`PING_EVERY=0 $P create sdk`. Then the first byte after the suspend is the
-first text delta, SEC seconds after the call started, as in scenario A.
+Over HTTPS, to keep the actor suspended for the whole think, turn the pings
+off: `PING_EVERY=0 $P create sdk-https`. Then the first byte after the
+suspend is the first text delta, SEC seconds after the call started, as in
+scenario A.
 
 What to check:
 
@@ -408,7 +433,9 @@ What to check:
   got every event, in order.
 - slowserver logs one `req start` for the call. With `max_retries=0`, a broken
   connection shows as `call error`, not as a quiet second request.
-- With pings on: one resume per suspend, each within PING_EVERY seconds.
+- `sdk`: one resume, at the first text delta.
+- `sdk-https` with pings on: one resume per suspend, each within PING_EVERY
+  seconds.
 
 ## Scenario H: snapshot size
 
@@ -566,13 +593,253 @@ slowserver's `req done ... elapsed=20m0...` with no `client went away`.
 Limits on the way:
 
 - The holder drops a parked connection after 30 minutes (`parked TTL expired`
-  in the holder log). A `SEC` above about 1800 crosses that.
+  in the holder log). A `SEC` above about 1800 crosses that. The call is
+  still waiting, so the holder then resumes the actor, and llmwaiter logs
+  `call error` with a reset.
 - The holder's 10-minute resume budget starts at the first byte from the
   server, so a long wait does not use it up.
 - The snapshot is restored from object storage (scenario J).
-- slowserver has no idle timeout. A real API or proxy may close a quiet
-  connection sooner. The holder then gets EOF, resumes the actor, and the
-  actor reads the EOF.
+- `slow` has no idle timeout. A real API or proxy may close or reset a quiet
+  connection sooner. If the call is still waiting on it, the holder resumes
+  the actor (`reason=truncated`), and the actor sees the connection end.
+  Scenario N covers a close of an idle connection, which does not wake the
+  actor.
+
+## Wake modes: scenarios N, P1, P2, Q and R
+
+These scenarios test when the holder wakes a suspended actor. They need the
+holder change that reads `ATE_POC_WAKE`. The round 2 holder wakes the actor on
+any upstream byte or EOF, so it fails N, P2 and Q and logs no wake decisions.
+
+- Default (`first-byte`): the holder wakes the actor at the first upstream
+  byte on a parked connection.
+- `ATE_POC_WAKE=response-end` on the template container: the holder wakes the
+  actor only when the response in flight has fully arrived. That is the end of
+  a `Content-Length` body or the last chunk of a chunked body.
+- In both modes, the server closing a plain HTTP connection with no request
+  in flight does not wake the actor. A close or reset while a request waits
+  for its response does (`reason=truncated`).
+- Over TLS the holder cannot see requests, so it wakes the actor on any byte.
+  A server that closes an idle TLS connection first sends a close_notify
+  alert, and that wakes the actor. A reset wakes it too (`reason=reset`).
+
+The holder can only follow HTTP framing in plain text, so these kinds use port
+80.
+
+For each event on a parked connection, the holder logs an
+`egress holder: wake decision` line. The holder logs JSON. The lines below are
+shortened to key=value, and the field names are a sketch: the holder change
+sets the exact ones. What matters is the event and `wake`. To see the decisions
+next to the other holder lines:
+
+```bash
+kubectl --context kind-kind -n ate-system logs deploy/atenet-egress -c ext-proc |
+  grep -E 'wake decision|connection (opened|parked|attached|closed)|resume attempt|actor resumed'
+```
+
+## Scenario N: the server closes an idle keep-alive connection
+
+The actor makes one short call to `slow-idle` and keeps the connection in its
+client pool. While the actor is suspended, `slow-idle` closes that connection
+after 20 s idle. Nothing is waiting on it, so the actor must stay suspended.
+
+```bash
+$P deploy-server           # once; also deploys slow-idle
+$P create idle-keepalive
+$P resume poc-idle-keepalive
+# right after "call done" (slow-idle closes the connection 20 s later):
+$P suspend poc-idle-keepalive
+# wait at least 40 s
+$P state poc-idle-keepalive    # still ACTOR_STATE_SUSPENDED
+$P resume poc-idle-keepalive
+```
+
+slow-idle (`kubectl --context kind-kind -n poc-target logs deploy/slow-idle -f`).
+The remote address is the holder, which dialed the server:
+
+```
+... slowserver listening on :8080 idleTimeout=20s
+... req start id=1 remote=10.244.0.30:40312 GET /slow?sec=1
+... req done id=1 status=200 bytes=65730 elapsed=1.001s
+... conn closed while idle remote=10.244.0.30:40312 idle=20.001s idleTimeout=20s
+```
+
+Holder:
+
+```
+connection opened   id=ab12... destination=10.96.80.5:80
+connection parked   id=ab12... upRecv=... downSent=... resume=false
+wake decision       id=ab12... mode=first-byte event=upstream-eof inFlight=false wake=false
+                                  <- no resume attempt; the actor stays suspended
+connection attached id=ab12... downOffset=... upOffset=... replay=0    <- the manual resume
+connection closed   id=ab12...
+```
+
+llmwaiter:
+
+```
+... llmwaiter start target=http://slow-idle.poc-target.svc.cluster.local/slow?sec=1 ... keepAlive=true ATE_POC_HOLD_EGRESS="1" ATE_POC_WAKE=""
+... call start seq=1 url=http://slow-idle.poc-target.svc.cluster.local/slow?sec=1
+... call conn seq=1 local=<actor-ip>:51234 remote=10.96.80.5:80
+... call done seq=1 status=200 bytes=65730 sha256=... elapsed=1.01s monoElapsed=1.01s verify=ok
+... idle: INTERVAL=0, no more calls
+                                  <- suspended here
+... heartbeat n=6 wallGap=45.2s monoGap=2s GAP               <- the manual resume
+... pool conn closed local=<actor-ip>:51234 remote=10.96.80.5:80 by=peer err=EOF sinceLastRead=45.9s
+```
+
+What to check:
+
+- slow-idle logs `conn closed while idle` while `$P state` shows the actor
+  SUSPENDED.
+- The holder's decision for that EOF is `wake=false`. There is no
+  `resume attempt` or `actor resumed` until the manual resume, and ateapi logs
+  no ResumeActor from `spiffe://cluster.local/ns/ate-system/sa/atenet-egress`.
+- After the manual resume, llmwaiter logs `pool conn closed ... by=peer err=EOF`:
+  the close reaches the client only then. There is no `call error`, because no
+  call was in flight.
+- If `pool conn closed` appears before the suspend, the suspend came too late.
+  Run `$P create idle-keepalive` and suspend sooner, or give slow-idle more
+  time with `IDLE_TIMEOUT=60s $P deploy-server`.
+
+## Scenarios P1 and P2: the SDK over plain HTTP, first byte or response end
+
+Both use scenario G's SDK call (think 60 s, a ping every 5 s), sent to
+`http://slow.poc-target.svc.cluster.local`. P1 uses the default wake mode,
+P2 sets `ATE_POC_WAKE=response-end`.
+
+P1:
+
+```bash
+$P create sdk-plain
+$P resume poc-sdk-plain
+# after "event seq=1 content_block_start":
+$P suspend poc-sdk-plain   # suspend again after each resume if you like
+```
+
+Expect scenario G's result. Each ping wakes the actor, within 5 s of each
+suspend. The holder logs this for every suspend:
+
+```
+connection parked   id=cd34... upRecv=... downSent=... resume=false
+wake decision       id=cd34... mode=first-byte event=data inFlight=true wake=true
+resume attempt      attempt=1 code=OK
+actor resumed       attempts=1
+connection attached id=cd34... replay=41
+```
+
+sdkclient's start line shows `baseURL=http://slow.poc-target.svc.cluster.local`
+and `ATE_POC_WAKE=''`. Its `call conn` line shows the slow Service's cluster IP
+on port 80.
+
+P2:
+
+```bash
+$P create sdk-plain-response-end
+$P resume poc-sdk-plain-response-end
+# after "event seq=1 content_block_start":
+$P suspend poc-sdk-plain-response-end
+# do nothing; the actor stays suspended until the reply ends, about 61.6 s after "call start"
+```
+
+Holder:
+
+```
+connection parked   id=ef56... upRecv=... downSent=... resume=false
+wake decision       id=ef56... mode=response-end event=data inFlight=true wake=false     <- each ping, every 5 s
+...
+wake decision       id=ef56... mode=response-end event=response-end wake=true            <- the last chunk, after message_stop
+resume attempt      attempt=1 code=OK
+actor resumed       attempts=1
+connection attached id=ef56... replay=...      <- every ping, delta and stop event since the park
+```
+
+sdkclient:
+
+```
+... sdkclient start ... ATE_POC_HOLD_EGRESS='1' ATE_POC_WAKE='response-end'
+... event seq=1 content_block_start after=0.016s
+                                  <- suspended here
+... heartbeat n=6 wallGap=1m0.9s monoGap=2.001s GAP
+... delta seq=1 n=1 text='Line 01 of the slowserver reply: ...' after=61.7s
+...
+... delta seq=1 n=32 text='Line 32 of the slowserver reply: ...' after=61.7s
+... event seq=1 message_stop after=61.7s
+... call done seq=1 stopReason=end_turn deltas=32 chars=2496 sha256=ed0bf38b... expected=ed0bf38b... elapsed=61.7s monoElapsed=... verify=ok
+```
+
+What to check:
+
+- P1: one resume per suspend, each at a ping.
+- P2: exactly one `actor resumed`, after slowserver's `text done` line.
+  slowserver logs every `ping n=... written` while the actor stays SUSPENDED.
+- P2: the 32 deltas arrive within a few milliseconds of each other. In P1 they
+  are 50 ms apart, as slowserver sends them.
+- Both: `verify=ok`, one `req start` and no `client went away`.
+
+## Scenario Q: /stream, woken at the response end
+
+```bash
+$P create stream-response-end
+$P resume poc-stream-response-end
+# after "call headers" and a couple of chunk lines:
+$P suspend poc-stream-response-end
+```
+
+Scenario C's call with `ATE_POC_WAKE=response-end`. The lines every 5 s do not
+wake the actor. The summary line and the last chunk, 60 s after the call
+started, do.
+
+Holder:
+
+```
+connection parked   id=0a1b... upRecv=... downSent=... resume=false
+wake decision       id=0a1b... mode=response-end event=data inFlight=true wake=false     <- each line, every 5 s
+...
+wake decision       id=0a1b... mode=response-end event=response-end wake=true
+actor resumed       attempts=1
+```
+
+llmwaiter:
+
+```
+... call headers seq=1 status=200 contentLength=-1 after=4ms
+... chunk seq=1 n=74 total=74 after=4ms
+... chunk seq=1 n=86 total=160 after=5.004s
+                                  <- suspended here
+... heartbeat n=8 wallGap=55.2s monoGap=2s GAP
+... chunk seq=1 n=1098 total=1258 after=1m0.1s     <- every later line and the summary, in one burst
+... call done seq=1 status=200 bytes=1258 sha256=... elapsed=1m0.1s monoElapsed=... verify=ok
+```
+
+What to check: one `actor resumed`, after slowserver's `req done`; one `GAP`
+heartbeat; `verify=ok`.
+
+## Scenario R: /slow, woken at the response end
+
+```bash
+$P create slow-response-end
+$P resume poc-slow-response-end
+# after "call start":
+$P suspend poc-slow-response-end
+```
+
+Scenario A's call with `ATE_POC_WAKE=response-end`. The server sends the
+headers and the 64 KiB body at once after 60 s. The holder wakes the actor once
+it has the whole `Content-Length` body. Reads before that may log
+`wake=false`:
+
+```
+connection parked   id=2c3d... upRecv=101 downSent=0 resume=false
+wake decision       id=2c3d... mode=response-end event=data inFlight=true wake=false     <- only if the body arrives in pieces
+wake decision       id=2c3d... mode=response-end event=response-end wake=true
+actor resumed       attempts=1
+connection attached id=2c3d... downOffset=0 upOffset=101 replay=65961
+```
+
+llmwaiter logs what it logs in scenario A, ending with `verify=ok`. The resume
+comes at about the same time as in A, because the body is small and arrives
+all at once.
 
 ## Micro-VM scenarios A-D
 
@@ -611,7 +878,9 @@ Expect the results of A-D. Differences:
   replacement pod is slow.
 - A guest boots and restores more slowly than gVisor. The templates allow
   120 s for the wakeup probe.
-- `poc-microvm-sdk` runs scenario G on micro-VM.
+- `poc-microvm-sdk` runs scenario G on micro-VM. For the wake scenarios,
+  `$P create` with `microvm-sdk-plain`, `microvm-sdk-plain-response-end` or
+  `microvm-idle-keepalive` makes the micro-VM actor for P1, P2 or N.
 
 ## Where else to look
 

@@ -36,6 +36,9 @@ import (
 const (
 	// EnvName opts an actor in when any template container sets it to 1.
 	EnvName = "ATE_POC_HOLD_EGRESS"
+	// WakeEnvName picks the holder wake mode of an opted-in actor:
+	// first-byte (default) or response-end.
+	WakeEnvName = "ATE_POC_WAKE"
 	// FileName is written at the top of the checkpoint dir, so the snapshot
 	// ships it.
 	FileName    = "egress-handoff.json"
@@ -52,6 +55,19 @@ func Requested(spec *ateworkerpb.WorkloadSpec) bool {
 		}
 	}
 	return false
+}
+
+// Wake returns the first ATE_POC_WAKE value a container sets, or "".
+// atunnel validates it.
+func Wake(spec *ateworkerpb.WorkloadSpec) string {
+	for _, container := range spec.GetContainers() {
+		for _, env := range container.GetContainerSpec().GetEnv() {
+			if name, value, ok := strings.Cut(env, "="); ok && name == WakeEnvName {
+				return value
+			}
+		}
+	}
+	return ""
 }
 
 // handoffFile is the content of egress-handoff.json.

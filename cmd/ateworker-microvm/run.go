@@ -35,6 +35,7 @@ import (
 	"go.ate.dev/substrate/internal/ateworker/actornet"
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
 	"go.ate.dev/substrate/internal/ateworker/egresshandoff"
+	"go.ate.dev/substrate/internal/atunnel"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/ch"
@@ -271,6 +272,7 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 		egressGateway:    req.GetEgressGateway(),
 		size:             sizing.FromLimits(req.GetResources().GetLimits()),
 		holdEgress:       egresshandoff.Requested(req.GetSpec()),
+		holdWake:         egresshandoff.Wake(req.GetSpec()),
 	}
 
 	attribution := p.actorAttribution()
@@ -329,6 +331,12 @@ type actorBootParams struct {
 	// checkpoint can hand its connections over. POC: set by
 	// ATE_POC_HOLD_EGRESS=1 on a template container.
 	holdEgress bool
+	// holdWake is the holder wake mode from ATE_POC_WAKE. POC.
+	holdWake string
+}
+
+func (p actorBootParams) holdOptions() atunnel.HoldOptions {
+	return atunnel.HoldOptions{Hold: p.holdEgress, Wake: p.holdWake}
 }
 
 func (p actorBootParams) attribution() resources.ActorAttribution {
@@ -404,7 +412,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 		return fmt.Errorf("ateworker-microvm requires %q and %q asset paths", assetKernel, assetImage)
 	}
 	rr := s.resolveRuntime(paths)
-	egress, err := s.tunnel.PrepareEgressHold(ctx, p.attribution(), p.egressGateway, p.holdEgress)
+	egress, err := s.tunnel.PrepareEgressHold(ctx, p.attribution(), p.egressGateway, p.holdOptions())
 	if err != nil {
 		return err
 	}

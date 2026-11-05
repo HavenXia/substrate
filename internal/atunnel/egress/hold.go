@@ -26,6 +26,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -98,14 +99,15 @@ func (c *holdConn) close() {
 	closeRaw(c.holder)
 }
 
-// abort is close for a conn that did not end on its own: the holder sees a
-// reset and closes the upstream, rather than a FIN it would take for the
-// actor's half-close.
+// abort is close for a conn that did not end on its own: both ends see a
+// reset. The holder then closes the upstream rather than take a FIN for the
+// actor's half-close, and the actor does not take an EOF for the end of a
+// response.
 func (c *holdConn) abort() {
 	// Holder first: closing the actor ends copyUp, which would send a
 	// close_notify.
 	resetRaw(c.holder)
-	_ = c.actor.Close()
+	resetActor(c.actor)
 }
 
 // closeRaw closes a holder data conn without sending a TLS close_notify,
@@ -401,7 +403,7 @@ func (e *Proxy) park(ctx context.Context, active *activation, c *holdConn) (Froz
 
 // Adopt attaches restored actor sockets to their parked holder connections
 // and resumes copying, so they can be frozen again. It takes ownership of
-// every conn and closes the ones it cannot attach. Conns attach in parallel,
+// every conn and resets the ones it cannot attach. Conns attach in parallel,
 // so a holder replica that is gone costs one dial timeout, not one per conn.
 func (e *Proxy) Adopt(actorUID string, conns []AdoptedConn) error {
 	e.mu.Lock()
@@ -417,11 +419,18 @@ func (e *Proxy) Adopt(actorUID string, conns []AdoptedConn) error {
 	}
 	e.mu.Unlock()
 	if err != nil {
+		var holder *HolderClient
+		if active != nil {
+			holder = active.holder
+		}
+		var wg sync.WaitGroup
 		for _, ac := range conns {
-			if ac.Conn != nil {
-				_ = ac.Conn.Close()
+			resetActor(ac.Conn)
+			if holder != nil {
+				wg.Go(func() { dropParked(holder, ac) })
 			}
 		}
+		wg.Wait()
 		return err
 	}
 
@@ -430,9 +439,7 @@ func (e *Proxy) Adopt(actorUID string, conns []AdoptedConn) error {
 	for i, ac := range conns {
 		wg.Go(func() {
 			if err := e.adoptOne(active, ac); err != nil {
-				if ac.Conn != nil {
-					_ = ac.Conn.Close()
-				}
+				resetActor(ac.Conn)
 				errs[i] = fmt.Errorf("egress: adopting connection %s: %w", ac.ID, err)
 			}
 		})
@@ -441,17 +448,48 @@ func (e *Proxy) Adopt(actorUID string, conns []AdoptedConn) error {
 	return errors.Join(errs...)
 }
 
-func (e *Proxy) adoptOne(active *activation, ac AdoptedConn) error {
-	if ac.Conn == nil {
-		return fmt.Errorf("no socket")
+// resetActor closes a restored actor socket with a TCP reset, so the actor
+// sees an error rather than an EOF that could pass for a complete response.
+func resetActor(conn *net.TCPConn) {
+	if conn == nil {
+		return
 	}
-	if ac.UpSent < 0 || ac.DownWritten < int64(len(ac.UnsentTail)) {
-		return fmt.Errorf("invalid offsets: up %d, down %d, unsent tail %d", ac.UpSent, ac.DownWritten, len(ac.UnsentTail))
+	_ = conn.SetLinger(0)
+	_ = conn.Close()
+}
+
+// dropParked tells the holder, best effort, to close a parked conn the
+// actor no longer has, so it neither wakes the actor nor waits out its TTL.
+func dropParked(holder *HolderClient, ac AdoptedConn) {
+	ctx, cancel := context.WithTimeout(context.Background(), holderDropTimeout)
+	defer cancel()
+	if err := holder.drop(ctx, ac.HolderAddr, ac.ID, ac.Destination); err != nil {
+		slog.Warn("atunnel could not drop an egress connection it failed to adopt; it stays parked until its TTL",
+			slog.String("connID", ac.ID), slog.Any("err", err))
+	}
+}
+
+func (e *Proxy) adoptOne(active *activation, ac AdoptedConn) error {
+	var err error
+	switch {
+	case ac.Conn == nil:
+		err = fmt.Errorf("no socket")
+	case ac.UpSent < 0 || ac.DownWritten < int64(len(ac.UnsentTail)):
+		err = fmt.Errorf("invalid offsets: up %d, down %d, unsent tail %d", ac.UpSent, ac.DownWritten, len(ac.UnsentTail))
+	}
+	if err != nil {
+		dropParked(active.holder, ac)
+		return err
 	}
 	ctx, cancel := context.WithTimeout(active.ctx, e.tunnelOpenTimeout)
 	holder, err := active.holder.attach(ctx, ac.HolderAddr, ac.ID, ac.Destination, ac.DownWritten, ac.UpSent)
 	cancel()
 	if err != nil {
+		// A refusal other than 404 leaves the conn parked at the holder.
+		var rejected *ConnectRejectedError
+		if errors.As(err, &rejected) && rejected.StatusCode != http.StatusNotFound {
+			dropParked(active.holder, ac)
+		}
 		return err
 	}
 	// A later freeze parks at the same replica.

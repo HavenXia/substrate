@@ -201,13 +201,23 @@ type ActorEgress struct {
 // PrepareEgress mints the actor's certificate and builds its gateway client. A
 // nil gateway means the actor has no tunneled egress and yields a nil result.
 func (t *Tunnel) PrepareEgress(ctx context.Context, actor resources.ActorAttribution, gateway *ateworkerpb.EgressGateway) (*ActorEgress, error) {
-	return t.PrepareEgressHold(ctx, actor, gateway, false)
+	return t.PrepareEgressHold(ctx, actor, gateway, HoldOptions{})
 }
 
-// PrepareEgressHold is PrepareEgress. POC: with hold, the actor's connections go
-// through the egress holder on the gateway host, so Egress.Freeze can park
-// them across a checkpoint.
-func (t *Tunnel) PrepareEgressHold(ctx context.Context, actor resources.ActorAttribution, gateway *ateworkerpb.EgressGateway, hold bool) (*ActorEgress, error) {
+// HoldOptions selects hold mode for PrepareEgressHold.
+// POC: suspend-on-egress.
+type HoldOptions struct {
+	// Hold sends the actor's connections through the egress holder.
+	Hold bool
+	// Wake is the holder wake mode, egress.HolderWakeFirstByte or
+	// egress.HolderWakeResponseEnd; "" leaves the holder's default.
+	Wake string
+}
+
+// PrepareEgressHold is PrepareEgress. POC: with opts.Hold, the actor's
+// connections go through the egress holder on the gateway host, so
+// Egress.Freeze can park them across a checkpoint.
+func (t *Tunnel) PrepareEgressHold(ctx context.Context, actor resources.ActorAttribution, gateway *ateworkerpb.EgressGateway, opts HoldOptions) (*ActorEgress, error) {
 	if gateway == nil {
 		return nil, nil
 	}
@@ -246,12 +256,13 @@ func (t *Tunnel) PrepareEgressHold(ctx context.Context, actor resources.ActorAtt
 		return nil, fmt.Errorf("while configuring actor egress client: %w", err)
 	}
 	var holder *egress.HolderClient
-	if hold {
+	if opts.Hold {
 		holder, err = egress.NewHolderClient(egress.HolderConfig{
 			Address:              net.JoinHostPort(serverName, holderPort),
 			ServerName:           serverName,
 			TrustBundlePath:      t.cfg.EgressTrustBundle,
 			GetClientCertificate: certificateSource.GetClientCertificate,
+			Wake:                 opts.Wake,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("while configuring actor egress holder client: %w", err)

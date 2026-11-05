@@ -232,8 +232,9 @@ func (f *Frozen) closeConns(ctx context.Context) {
 	f.conns = nil
 }
 
-// closeAndDrop closes frozen connections that are not handed off and tells
-// the holder, so their upstreams close instead of waking the actor.
+// closeAndDrop resets frozen connections that are not handed off and tells
+// the holder, so their upstreams close instead of waking the actor. The
+// reset keeps the actor from taking an EOF for the end of a response.
 func closeAndDrop(ctx context.Context, actorUID string, conns []egress.FrozenConn) {
 	if len(conns) == 0 {
 		return
@@ -242,6 +243,7 @@ func closeAndDrop(ctx context.Context, actorUID string, conns []egress.FrozenCon
 	defer cancel()
 	var wg sync.WaitGroup
 	for _, c := range conns {
+		_ = c.Conn.SetLinger(0)
 		_ = c.Conn.Close()
 		wg.Go(func() {
 			if err := c.Drop(ctx); err != nil {

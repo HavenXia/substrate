@@ -697,8 +697,8 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	//   * Correct runsc version is downloaded and placed on disk.
 	//   * The OCI bundles of the application containers are set up.
 
-	holdEgress := egresshandoff.Requested(req.GetSpec())
-	egress, err := s.tunnel.PrepareEgressHold(ctx, workerstats.ActorAttributionFromRequest(req), req.GetEgressGateway(), holdEgress)
+	holdEgress, holdWake := egresshandoff.Requested(req.GetSpec()), egresshandoff.Wake(req.GetSpec())
+	egress, err := s.tunnel.PrepareEgressHold(ctx, workerstats.ActorAttributionFromRequest(req), req.GetEgressGateway(), atunnel.HoldOptions{Hold: holdEgress, Wake: holdWake})
 	if err != nil {
 		return nil, err
 	}
@@ -709,7 +709,7 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	}
 	hosted.holdEgress = holdEgress
 	if holdEgress {
-		slog.InfoContext(ctx, "egress-handoff: actor egress runs in hold mode", slog.String("actorUID", req.GetActorUid()))
+		slog.InfoContext(ctx, "egress-handoff: actor egress runs in hold mode", slog.String("actorUID", req.GetActorUid()), slog.String("wake", holdWake))
 	}
 	rcmd := &runsc{
 		path:           req.GetRunscPath(),
@@ -1205,8 +1205,8 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	//   * The OCI bundles of the application containers are set up.
 	//   * Checkpoint downloaded and placed on disk
 
-	holdEgress := egresshandoff.Requested(req.GetSpec())
-	egress, err := s.tunnel.PrepareEgressHold(ctx, attribution, req.GetEgressGateway(), holdEgress)
+	holdEgress, holdWake := egresshandoff.Requested(req.GetSpec()), egresshandoff.Wake(req.GetSpec())
+	egress, err := s.tunnel.PrepareEgressHold(ctx, attribution, req.GetEgressGateway(), atunnel.HoldOptions{Hold: holdEgress, Wake: holdWake})
 	timing.egressPrepare = lap(&tLast)
 	if err != nil {
 		return nil, err
@@ -1219,7 +1219,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	hosted.holdEgress = holdEgress
 	if holdEgress {
 		slog.InfoContext(ctx, "egress-handoff: actor egress runs in hold mode",
-			slog.String("actorUID", req.GetActorUid()), slog.String("fidelity", fidelity.String()))
+			slog.String("actorUID", req.GetActorUid()), slog.String("fidelity", fidelity.String()), slog.String("wake", holdWake))
 	}
 	rcmd := &runsc{
 		path:           req.GetRunscPath(),

@@ -15,7 +15,8 @@
 // This file is the egress holder (POC): a TLS listener next to the ext_proc
 // server that owns the upstream connections of hold-mode actors. It keeps an
 // upstream open while the actor is suspended, buffers what arrives, resumes
-// the actor, and replays the buffer when the restored atunnel attaches.
+// the actor when the wake policy (holderwake.go) says so, and replays the
+// buffer when the restored atunnel attaches.
 //
 // Wire protocol: one HTTP/1.1 CONNECT per TLS connection, selected by the
 // Ate-Holder-Op header (open, park, attach, drop). See the POC SPEC.
@@ -32,13 +33,15 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
-	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -108,10 +111,21 @@ type Holder struct {
 	requestTimeout       time.Duration
 
 	mu sync.Mutex
-	// ctx is Serve's context; resume loops derive from it.
-	ctx     context.Context
-	conns   map[string]*heldConn
-	resumes singleflight.Group
+	// ctx is Serve's context.
+	ctx   context.Context
+	conns map[string]*heldConn
+	// resuming holds the actors that have a resume loop running. A true
+	// value keeps the loop going once the actor holds no conn.
+	resuming map[string]bool
+
+	// Resume loops run under resumeCtx; shutdown cancels it and waits for
+	// resumeWG before it drops parked conns.
+	resumeCtx    context.Context
+	resumeCancel context.CancelFunc
+	resumeWG     sync.WaitGroup
+	// stopping is set once shutdown starts: no more resumes or parks.
+	stopping     atomic.Bool
+	shutdownOnce sync.Once
 }
 
 // NewHolder builds a holder that authenticates actors through handler.
@@ -120,6 +134,7 @@ func NewHolder(handler *Handler, cfg HolderConfig) *Holder {
 	if parkedTTL <= 0 {
 		parkedTTL = DefaultHolderParkedTTL
 	}
+	resumeCtx, resumeCancel := context.WithCancel(context.Background())
 	return &Holder{
 		handler:       handler,
 		advertiseAddr: cfg.AdvertiseAddress,
@@ -145,6 +160,9 @@ func NewHolder(handler *Handler, cfg HolderConfig) *Holder {
 		requestTimeout:       10 * time.Second,
 		ctx:                  context.Background(),
 		conns:                map[string]*heldConn{},
+		resuming:             map[string]bool{},
+		resumeCtx:            resumeCtx,
+		resumeCancel:         resumeCancel,
 	}
 }
 
@@ -182,6 +200,13 @@ type heldConn struct {
 	ttlTimer        *time.Timer
 	resumeRequested bool
 	closed          bool
+
+	// wake classifies traffic for the wake policy; its mode is fixed at open.
+	wake *wakeTracker
+	// parkFrom is the down offset the actor had at the last park.
+	parkFrom int64
+	// lastNoWake is the last logged reason not to wake during this park.
+	lastNoWake string
 }
 
 func (c *heldConn) downEnd() int64 { return c.downBase + int64(len(c.down)) }
@@ -195,8 +220,9 @@ type attachment struct {
 	writerDone chan struct{}
 }
 
-// Serve accepts holder connections on lis until ctx ends, then closes every
-// held connection.
+// Serve accepts holder connections on lis until ctx ends, then stops resume
+// loops and closes every held connection. A SIGTERM stops resume loops and
+// drops parked connections at once; attached ones run until ctx ends.
 func (s *Holder) Serve(ctx context.Context, lis net.Listener) error {
 	s.mu.Lock()
 	s.ctx = ctx
@@ -206,16 +232,28 @@ func (s *Holder) Serve(ctx context.Context, lis net.Listener) error {
 	}
 	stop := context.AfterFunc(ctx, func() { _ = lis.Close() })
 	defer stop()
+	// POC: the router passes its work context, which ends only after the
+	// drain, so the holder also watches for SIGTERM itself.
+	sigCtx, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM)
+	defer stopSignals()
+	go func() {
+		<-sigCtx.Done()
+		if ctx.Err() == nil {
+			s.shutdown(ctx, "SIGTERM")
+		}
+	}()
 	slog.InfoContext(ctx, "egress holder serving", slog.String("address", lis.Addr().String()), slog.String("advertise", s.advertiseAddr))
 	var backoff time.Duration
 	for {
 		raw, err := lis.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
+				s.shutdown(ctx, "context done")
 				s.closeAll()
 				return nil
 			}
 			if errors.Is(err, net.ErrClosed) {
+				s.shutdown(ctx, "listener closed")
 				s.closeAll()
 				return fmt.Errorf("egress holder accept: %w", err)
 			}
@@ -307,6 +345,12 @@ func (s *Holder) authenticate(ctx context.Context, conn *tls.Conn) (resources.Ac
 
 func (s *Holder) open(ctx context.Context, att *attachment, req *http.Request, id string, ref resources.ActorRef) {
 	log := slog.With(slog.String("id", id), slog.Any("actor", ref), slog.String("destination", req.Host))
+	mode, ok := parseWakeMode(req.Header.Get(holderWakeHeader))
+	if !ok {
+		log.WarnContext(ctx, "egress holder: open denied: unknown wake mode", slog.String("wake", req.Header.Get(holderWakeHeader)))
+		holderReject(att.tls, http.StatusBadRequest)
+		return
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, s.requestTimeout)
 	defer cancel()
 
@@ -356,6 +400,14 @@ func (s *Holder) open(ctx context.Context, att *attachment, req *http.Request, i
 
 	c := &heldConn{id: id, ref: ref, dest: req.Host, upstream: upConn.(*net.TCPConn), att: att}
 	c.cond = sync.NewCond(&c.mu)
+	c.wake = newWakeTracker(mode, func(proto wireProto, why string) {
+		effective := mode
+		if proto == protoOpaque {
+			effective = wakeFirstByte
+		}
+		log.InfoContext(ctx, "egress holder: wake tracking", slog.String("proto", proto.String()), slog.String("why", why),
+			slog.String("wake", mode), slog.String("effective", effective), slog.Bool("fallback", effective != mode))
+	})
 	s.mu.Lock()
 	if _, dup := s.conns[id]; dup {
 		s.mu.Unlock()
@@ -376,7 +428,7 @@ func (s *Holder) open(ctx context.Context, att *attachment, req *http.Request, i
 		att.abandon()
 		return
 	}
-	log.InfoContext(ctx, "egress holder: connection opened")
+	log.InfoContext(ctx, "egress holder: connection opened", slog.String("wake", mode))
 	go s.readData(c, att)
 	go s.writeDown(c, att)
 }
@@ -471,9 +523,21 @@ func (s *Holder) park(ctx context.Context, conn *tls.Conn, req *http.Request, id
 	c.mu.Unlock()
 	wake.Stop()
 
-	if !s.detach(c) {
+	from := int64(-1)
+	if hasActorDown {
+		from = actorDown
+	}
+	if !s.detach(c, from) {
 		// Already parked: answer again, idempotently.
 		log.InfoContext(ctx, "egress holder: park of a parked connection")
+	}
+	// A stopping holder would never resume the actor. Checked after detach,
+	// so a conn shutdown did not see as parked is dropped here.
+	if s.stopping.Load() {
+		log.WarnContext(ctx, "egress holder: park refused: holder stopping")
+		s.abort(c, "holder stopping", nil)
+		holderReject(conn, http.StatusServiceUnavailable)
+		return
 	}
 
 	c.mu.Lock()
@@ -484,16 +548,22 @@ func (s *Holder) park(ctx context.Context, conn *tls.Conn, req *http.Request, id
 	}
 	upRecv, downSent := c.upRecv, c.downSent
 	// Bytes or the EOF written to the old data conn may never have reached
-	// the actor; atunnel's offset says which.
-	pending := c.downEnd() > c.downSent || (c.upstreamDone && !c.downEOFSent)
+	// the actor; atunnel's offset says which. The wake policy judges what the
+	// actor has not received.
+	c.parkFrom = c.downSent
 	if hasActorDown {
-		pending = actorDown < c.downEnd() || c.upstreamDone
+		c.parkFrom = actorDown
 	}
-	trigger := !c.resumeRequested && pending
-	if trigger {
-		c.resumeRequested = true
+	var decision wakeDecision
+	var logDecision bool
+	if !c.resumeRequested && (c.downEnd() > c.parkFrom || c.upstreamDone) {
+		decision, logDecision = s.decideLocked(c)
 	}
+	trigger := logDecision && decision.wake
 	c.mu.Unlock()
+	if logDecision {
+		s.logWakeDecision(ctx, c, decision)
+	}
 
 	code = http.StatusOK
 	if upRecv != upOffset {
@@ -510,15 +580,22 @@ func (s *Holder) park(ctx context.Context, conn *tls.Conn, req *http.Request, id
 	}
 }
 
-// detach parks c and closes its data conn. It returns false if c was
+// detach parks c and closes its data conn. from is the down offset the
+// actor has; a negative from means downSent. It returns false if c was
 // already parked or closed.
-func (s *Holder) detach(c *heldConn) bool {
+func (s *Holder) detach(c *heldConn, from int64) bool {
 	c.mu.Lock()
 	if c.parked || c.closed {
 		c.mu.Unlock()
 		return false
 	}
 	c.parked = true
+	// With parked, so a wake decision never judges from an old offset.
+	c.parkFrom = from
+	if from < 0 {
+		c.parkFrom = c.downSent
+	}
+	c.lastNoWake = ""
 	c.parkGen++
 	gen := c.parkGen
 	c.resumeRequested = false
@@ -552,12 +629,20 @@ func (s *Holder) drop(ctx context.Context, conn *tls.Conn, id string, ref resour
 	slog.InfoContext(ctx, "egress holder: connection dropped", slog.String("id", id), slog.Any("actor", ref))
 }
 
+// expire aborts c if it is still in park gen. If the actor may still wait
+// on c, it resumes the actor, whose attach then fails with a reset.
 func (s *Holder) expire(c *heldConn, gen int) {
 	c.mu.Lock()
 	expired := c.parked && c.parkGen == gen && !c.closed
+	awaited := c.wake.awaited()
 	c.mu.Unlock()
-	if expired {
-		s.abort(c, "parked TTL expired", nil)
+	if !expired {
+		return
+	}
+	s.abort(c, "parked TTL expired", nil)
+	if awaited {
+		slog.InfoContext(s.baseCtx(), "egress holder: resuming actor for an expired connection", slog.String("id", c.id), slog.Any("actor", c.ref))
+		s.startResume(c.ref, true)
 	}
 }
 
@@ -586,7 +671,7 @@ func (s *Holder) attach(ctx context.Context, att *attachment, req *http.Request,
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 	// A park that never arrived: drop the stale data conn now.
-	if s.detach(c) {
+	if s.detach(c, downOffset) {
 		log.WarnContext(ctx, "egress holder: attach to an unparked connection; detached the old data conn")
 	}
 	c.mu.Lock()
@@ -649,8 +734,8 @@ func (s *Holder) lookup(id string, ref resources.ActorRef) (*heldConn, int) {
 	return c, http.StatusOK
 }
 
-// readUpstream retains every upstream byte and requests a resume for the
-// first one, or the EOF, that arrives while parked.
+// readUpstream retains every upstream byte and, while parked, asks the wake
+// policy whether what arrived resumes the actor.
 func (s *Holder) readUpstream(c *heldConn) {
 	defer holderRecover("readUpstream")
 	buf := make([]byte, holderCopyBuffer)
@@ -668,24 +753,33 @@ func (s *Holder) readUpstream(c *heldConn) {
 		n, err := c.upstream.Read(buf)
 		c.mu.Lock()
 		if n > 0 {
+			c.wake.down(c.downEnd(), buf[:n])
 			c.down = append(c.down, buf[:n]...)
 		}
 		if err != nil {
 			c.upstreamDone = true
-			if !errors.Is(err, io.EOF) {
+			if errors.Is(err, io.EOF) {
+				c.wake.eof(c.downEnd())
+			} else {
 				c.upstreamErr = err
+				c.wake.fail()
 			}
 		}
-		trigger := c.parked && !c.closed && !c.resumeRequested && (n > 0 || err != nil)
-		if trigger {
-			c.resumeRequested = true
+		var decision wakeDecision
+		var logDecision bool
+		if c.parked && !c.closed && !c.resumeRequested && (n > 0 || err != nil) {
+			decision, logDecision = s.decideLocked(c)
 		}
 		c.cond.Broadcast()
 		c.mu.Unlock()
 
-		if trigger {
-			slog.InfoContext(s.baseCtx(), "egress holder: upstream activity on a parked connection", slog.String("id", c.id), slog.Any("actor", c.ref))
-			s.requestResume(c.ref)
+		if logDecision {
+			ctx := s.baseCtx()
+			s.logWakeDecision(ctx, c, decision)
+			if decision.wake {
+				slog.InfoContext(ctx, "egress holder: upstream activity on a parked connection", slog.String("id", c.id), slog.Any("actor", c.ref))
+				s.requestResume(c.ref)
+			}
 		}
 		if err != nil {
 			return
@@ -701,6 +795,10 @@ func (s *Holder) readData(c *heldConn, att *attachment) {
 	for {
 		n, err := att.r.Read(buf)
 		if n > 0 {
+			// Before the write, so the request is known before its response.
+			c.mu.Lock()
+			c.wake.up(buf[:n])
+			c.mu.Unlock()
 			if _, werr := c.upstream.Write(buf[:n]); werr != nil {
 				if !s.stale(c, att) {
 					s.abort(c, "writing upstream", werr)
@@ -870,6 +968,13 @@ func (s *Holder) closeAll() {
 	}
 }
 
+// resumeForced reports whether ref's resume loop runs without held conns.
+func (s *Holder) resumeForced(ref resources.ActorRef) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resuming[ref.String()]
+}
+
 // holds reports whether ref has any held connection.
 func (s *Holder) holds(ref resources.ActorRef) bool {
 	s.mu.Lock()
@@ -902,24 +1007,118 @@ func (s *Holder) closeParked(ref resources.ActorRef, reason string) {
 	}
 }
 
-// requestResume starts the resume loop for ref unless one is running.
-func (s *Holder) requestResume(ref resources.ActorRef) {
-	s.resumes.DoChan(ref.String(), func() (any, error) {
+// wakeDecision is one wake policy decision for a parked conn.
+type wakeDecision struct {
+	wake          bool
+	reason, mode  string
+	proto         wireProto
+	from, downEnd int64
+	ended         bool
+}
+
+// decideLocked asks the wake policy about c, which is parked, and marks a
+// resume as requested if it wakes. It reports whether to log the decision:
+// always for a wake or a housekeeping event, otherwise once per reason and
+// park. c.mu is held.
+func (s *Holder) decideLocked(c *heldConn) (wakeDecision, bool) {
+	wake, reason := c.wake.decide(c.parkFrom, c.upstreamDone)
+	d := wakeDecision{wake: wake, reason: reason, mode: c.wake.effectiveMode(), proto: c.wake.proto,
+		from: c.parkFrom, downEnd: c.downEnd(), ended: c.upstreamDone}
+	if wake {
+		c.resumeRequested = true
+		return d, true
+	}
+	if reason == c.lastNoWake && reason != wakeReasonHousekeeping {
+		return d, false
+	}
+	c.lastNoWake = reason
+	return d, true
+}
+
+func (s *Holder) logWakeDecision(ctx context.Context, c *heldConn, d wakeDecision) {
+	slog.InfoContext(ctx, "holder wake decision", slog.String("id", c.id), slog.Any("actor", c.ref),
+		slog.Bool("wake", d.wake), slog.String("reason", d.reason), slog.String("mode", d.mode), slog.String("proto", d.proto.String()),
+		slog.Int64("from", d.from), slog.Int64("downEnd", d.downEnd), slog.Bool("upstreamEnded", d.ended))
+}
+
+// requestResume starts the resume loop for ref unless one is running or the
+// holder is stopping.
+func (s *Holder) requestResume(ref resources.ActorRef) { s.startResume(ref, false) }
+
+// startResume is requestResume; with force the loop resumes ref even once
+// it holds no conn.
+func (s *Holder) startResume(ref resources.ActorRef, force bool) {
+	key := ref.String()
+	s.mu.Lock()
+	if s.stopping.Load() {
+		s.mu.Unlock()
+		slog.InfoContext(s.baseCtx(), "egress holder: stopping; not resuming actor", slog.Any("actor", ref))
+		return
+	}
+	if forced, running := s.resuming[key]; running {
+		s.resuming[key] = forced || force
+		s.mu.Unlock()
+		return
+	}
+	s.resuming[key] = force
+	s.resumeWG.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.resumeWG.Done()
 		s.resumeLoop(ref)
-		return nil, nil
+		s.mu.Lock()
+		delete(s.resuming, key)
+		s.mu.Unlock()
+	}()
+}
+
+// shutdown stops every resume loop, then drops the parked conns, so a
+// stopping replica never resumes an actor. It runs once; attached conns are
+// left to Serve.
+func (s *Holder) shutdown(ctx context.Context, reason string) {
+	s.shutdownOnce.Do(func() {
+		// Under s.mu, so no resume loop starts after the Wait below.
+		s.mu.Lock()
+		s.stopping.Store(true)
+		s.mu.Unlock()
+		s.resumeCancel()
+		s.resumeWG.Wait()
+
+		s.mu.Lock()
+		conns := make([]*heldConn, 0, len(s.conns))
+		for _, c := range s.conns {
+			conns = append(conns, c)
+		}
+		s.mu.Unlock()
+		dropped := 0
+		for _, c := range conns {
+			c.mu.Lock()
+			parked := c.parked
+			c.mu.Unlock()
+			if parked {
+				s.abort(c, "holder stopping", nil)
+				dropped++
+			}
+		}
+		slog.InfoContext(ctx, "egress holder stopping: resume loops stopped, parked connections dropped",
+			slog.String("reason", reason), slog.Int("dropped", dropped))
 	})
 }
 
-// resumeLoop calls ResumeActor until it succeeds, the actor is gone, or the
-// budget runs out.
+// resumeLoop calls ResumeActor until it succeeds, the actor is gone, the
+// budget runs out, or the holder stops.
 func (s *Holder) resumeLoop(ref resources.ActorRef) {
 	defer holderRecover("resumeLoop")
-	ctx := s.baseCtx()
+	ctx := s.resumeCtx
 	log := slog.With(slog.Any("actor", ref))
 	deadline := time.Now().Add(s.resumeBudget)
 	backoff := s.resumeBackoffInitial
 	for attempt := 1; ; attempt++ {
-		if !s.holds(ref) {
+		if ctx.Err() != nil {
+			log.InfoContext(ctx, "egress holder: stopping; resume loop ended", slog.Int("attempt", attempt))
+			return
+		}
+		if !s.holds(ref) && !s.resumeForced(ref) {
 			// Every conn was dropped or expired; nothing to attach.
 			log.InfoContext(ctx, "egress holder: actor has no held connections; not resuming it", slog.Int("attempt", attempt))
 			return
@@ -931,6 +1130,10 @@ func (s *Holder) resumeLoop(ref resources.ActorRef) {
 		code := status.Code(err)
 		log.InfoContext(ctx, "egress holder resume attempt", slog.Int("attempt", attempt), slog.String("code", code.String()),
 			slog.Duration("latency", time.Since(start)), slog.Any("err", err))
+		if err != nil && ctx.Err() != nil {
+			log.InfoContext(ctx, "egress holder: stopping; resume loop ended", slog.Int("attempt", attempt))
+			return
+		}
 		switch code {
 		case codes.OK:
 			log.InfoContext(ctx, "egress holder: actor resumed", slog.Int("attempts", attempt), slog.Bool("resumed", resp.GetResumed()))

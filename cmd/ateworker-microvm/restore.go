@@ -161,6 +161,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 		egressGateway:    req.GetEgressGateway(),
 		size:             sizing.FromLimits(req.GetResources().GetLimits()),
 		holdEgress:       egresshandoff.Requested(req.GetSpec()),
+		holdWake:         egresshandoff.Wake(req.GetSpec()),
 	}
 	restoreDir := p.actorDirs.GetRestoreDir()
 	durableDir := p.actorDirs.GetDurableDirVolumeMountsDir()
@@ -269,7 +270,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	}
 
 	rr := s.resolveRuntime(p.assetPaths)
-	egress, err := s.tunnel.PrepareEgressHold(ctx, p.attribution(), p.egressGateway, p.holdEgress)
+	egress, err := s.tunnel.PrepareEgressHold(ctx, p.attribution(), p.egressGateway, p.holdOptions())
 	if err != nil {
 		return err
 	}

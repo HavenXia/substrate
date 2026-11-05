@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -198,6 +199,43 @@ func TestHTTPSServesSameHandlersWithSelfSignedCert(t *testing.T) {
 	if hex.EncodeToString(peer[:]) != cert.sha256 {
 		t.Errorf("peer certificate sha256 %x, want %s", peer, cert.sha256)
 	}
+}
+
+// With an idle timeout the server closes a keep-alive connection that stays
+// idle after a response, and logs the close.
+func TestIdleTimeoutClosesIdleKeepAliveConn(t *testing.T) {
+	logs := captureLog(t)
+	srv := httptest.NewUnstartedServer(nil)
+	srv.Config = newServer("", newMux(), 300*time.Millisecond)
+	srv.Start()
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "GET /slow?sec=0&bytes=10 HTTP/1.1\r\nHost: slow\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	r := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil || resp.Close {
+		t.Fatalf("response not kept alive: close=%t err=%v", resp.Close, err)
+	}
+
+	idleStart := time.Now()
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := r.ReadByte(); err != io.EOF {
+		t.Fatalf("read on the idle connection: %v, want EOF", err)
+	}
+	if idle := time.Since(idleStart); idle < 250*time.Millisecond {
+		t.Errorf("closed after %s idle, want about 300ms", idle)
+	}
+	waitFor(t, logs, "conn closed while idle remote="+conn.LocalAddr().String())
 }
 
 func waitFor(t *testing.T, logs *syncBuffer, substr string) {

@@ -43,6 +43,9 @@ const (
 	// holderAddrHeader on an open response names the holder replica that owns
 	// the conn; park, attach and drop for it go there.
 	holderAddrHeader = "Ate-Holder-Addr"
+	// holderWakeHeader on open selects when the holder resumes the parked
+	// actor for this conn.
+	holderWakeHeader = "Ate-Holder-Wake"
 
 	holderOpOpen   = "open"
 	holderOpPark   = "park"
@@ -53,17 +56,28 @@ const (
 	// caller's context has no deadline. The holder may wait 5s before it
 	// answers park.
 	holderExchangeTimeout = 15 * time.Second
-	// holderDropTimeout bounds the best-effort drop after a failed park.
+	// holderDropTimeout bounds the best-effort drop after a failed park or adopt.
 	holderDropTimeout = 5 * time.Second
 	// holderReplicaDialTimeout bounds the TCP connect to a conn's replica.
 	// A replica that is gone never answers, and its conns are lost anyway.
 	holderReplicaDialTimeout = 2 * time.Second
 )
 
+// Holder wake modes for HolderConfig.Wake.
+const (
+	// HolderWakeFirstByte resumes the actor at the first upstream byte that
+	// is not housekeeping. It is the holder's default.
+	HolderWakeFirstByte = "first-byte"
+	// HolderWakeResponseEnd resumes the actor once the response is complete.
+	HolderWakeResponseEnd = "response-end"
+)
+
 // HolderConfig configures a HolderClient.
 type HolderConfig struct {
 	Address, ServerName, TrustBundlePath string
 	GetClientCertificate                 func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
+	// Wake is the wake mode sent on open; "" leaves the holder's default.
+	Wake string
 }
 
 // HolderClient talks to the egress holder: one TLS connection per request.
@@ -71,6 +85,7 @@ type HolderConfig struct {
 // ServerName stays the same either way.
 type HolderClient struct {
 	address     string
+	wake        string
 	tlsConfig   *tls.Config
 	dialContext dialFunc
 }
@@ -89,6 +104,11 @@ func NewHolderClient(cfg HolderConfig) (*HolderClient, error) {
 	if cfg.TrustBundlePath == "" {
 		return nil, fmt.Errorf("egress: trust bundle path is required")
 	}
+	switch cfg.Wake {
+	case "", HolderWakeFirstByte, HolderWakeResponseEnd:
+	default:
+		return nil, fmt.Errorf("egress: unknown holder wake mode %q (want %s or %s)", cfg.Wake, HolderWakeFirstByte, HolderWakeResponseEnd)
+	}
 	trustPEM, err := os.ReadFile(cfg.TrustBundlePath)
 	if err != nil {
 		return nil, fmt.Errorf("egress: reading trust bundle: %w", err)
@@ -99,6 +119,7 @@ func NewHolderClient(cfg HolderConfig) (*HolderClient, error) {
 	}
 	return &HolderClient{
 		address:     cfg.Address,
+		wake:        cfg.Wake,
 		dialContext: (&net.Dialer{}).DialContext,
 		tlsConfig: &tls.Config{
 			MinVersion:           tls.VersionTLS12,
@@ -120,7 +141,11 @@ func newConnID() string {
 // open asks the holder to dial destination. It returns the data connection
 // and the address of the replica that owns it, or "" if none was sent.
 func (h *HolderClient) open(ctx context.Context, id, destination string) (net.Conn, string, error) {
-	conn, resp, err := h.exchange(ctx, "", holderOpOpen, id, destination, nil, true)
+	var headers map[string]string
+	if h.wake != "" {
+		headers = map[string]string{holderWakeHeader: h.wake}
+	}
+	conn, resp, err := h.exchange(ctx, "", holderOpOpen, id, destination, headers, true)
 	if err != nil {
 		return nil, "", err
 	}

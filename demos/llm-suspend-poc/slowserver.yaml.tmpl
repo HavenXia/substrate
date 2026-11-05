@@ -13,8 +13,10 @@
 # limitations under the License.
 
 # The egress target of the suspend-on-egress POC: a plain Deployment, not an
-# actor. poc.sh deploy-server fills in the IMAGE placeholder with the ko-built
-# digest. Shape copied from internal/e2e/fixtures/serverpod.yaml.tmpl.
+# actor. poc.sh deploy-server renders it twice: NAME=slow with no idle
+# timeout, and NAME=slow-idle with IDLE_TIMEOUT=20s for scenario N. It fills
+# in IMAGE with the ko-built digest. Shape copied from
+# internal/e2e/fixtures/serverpod.yaml.tmpl.
 # Service port 80 is HTTP, 443 is HTTPS with a certificate the server
 # generates at startup.
 
@@ -28,24 +30,28 @@ metadata:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: slow
+  name: ${NAME}
   namespace: poc-target
   labels:
-    app: slow
+    app: ${NAME}
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: slow
+      app: ${NAME}
   template:
     metadata:
       labels:
-        app: slow
+        app: ${NAME}
     spec:
       containers:
       - name: slow
         image: ${IMAGE}
         args: ["--listen=:8080", "--listen-tls=:8443"]
+        env:
+        # Closes keep-alive connections idle this long; 0 never does.
+        - name: IDLE_TIMEOUT
+          value: "${IDLE_TIMEOUT}"
         ports:
         - name: serve
           containerPort: 8080
@@ -74,11 +80,11 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: slow
+  name: ${NAME}
   namespace: poc-target
 spec:
   selector:
-    app: slow
+    app: ${NAME}
   ports:
   - name: serve
     port: 80

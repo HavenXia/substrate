@@ -237,7 +237,7 @@ func TestHandoffAcrossWorkersMicroVM(t *testing.T) {
 }
 
 // A failed checkpoint leaves the actor running: its frozen connection is
-// unlocked and closed, so the actor sees it end instead of hanging, and the
+// unlocked and reset, so the actor sees it fail instead of hanging, and the
 // holder drops its upstream.
 func TestAbortClosesConnections(t *testing.T) {
 	roottest.Require(t, "creates network namespaces and uses TCP_REPAIR")
@@ -256,8 +256,8 @@ func TestAbortClosesConnections(t *testing.T) {
 	frozen.Release()
 	_ = actor.SetReadDeadline(time.Now().Add(30 * time.Second))
 	_, err := actor.Read(make([]byte, 1))
-	if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
-		t.Fatalf("actor read after abort: got %v, want EOF or a reset", err)
+	if !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("actor read after abort: got %v, want a reset", err)
 	}
 	if n := env.holder.count(env.holder.replicaAddr, "drop"); n != 1 {
 		t.Errorf("holder replica saw %d drops, want 1", n)
