@@ -416,7 +416,7 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 	if err != nil {
 		return err
 	}
-	s.setHoldEgress(ctx, actorUID, p.holdEgress && egress != nil)
+	s.setHoldEgress(ctx, actorUID, p.holdEgress && egress != nil, p.holdWake)
 
 	// Networking (host side): the actor's own namespace. The tap is built below
 	// (after the VM exists) so its FDs are fresh. The caller unhosts on final

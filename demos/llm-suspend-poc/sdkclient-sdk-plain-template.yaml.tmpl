@@ -14,8 +14,8 @@
 
 # ActorTemplate (protojson-shaped ateapi.ActorTemplate) for scenario P1: as
 # scenario G, but the SDK calls the slow Service by its DNS name over plain
-# HTTP, so the holder can see the HTTP framing. The holder wakes the actor at
-# the first byte after a suspend (the default), here each SSE ping.
+# HTTP, so the holder can see the HTTP framing. SSE pings are housekeeping and
+# do not wake the actor; the first content event does (first-byte, the default).
 # poc.sh create fills in the ATESPACE, VERSION, IMAGE (sdkclient by digest),
 # SEC (default 60) and PING_EVERY (default 5) placeholders. TARGET_HOST does
 # not apply.

@@ -54,6 +54,8 @@ Pieces in this directory:
   1 GiB ballast.
 - `poc.sh`: build, deploy and helper commands. Run `poc.sh` with no
   arguments for the list.
+- `demo.sh`: runs scenario A, P1 or D in one command and prints a live
+  timeline (see Live demo).
 
 | Kind | Actor | Program and call | Pool | Scenarios |
 |---|---|---|---|---|
@@ -62,7 +64,7 @@ Pieces in this directory:
 | `control` | `poc-control` | llmwaiter, `GET /slow?sec=SEC`, no hold | counter | D |
 | `https` | `poc-https` | llmwaiter, `GET https://.../slow?sec=SEC` | counter | E |
 | `concurrent` | `poc-concurrent` | llmwaiter, 3 parallel `GET /slow?sec=SEC` | counter | F |
-| `sdk` | `poc-sdk` | sdkclient, thinks SEC s, pings every PING_EVERY s | counter | G |
+| `sdk` | `poc-sdk` | sdkclient over plain HTTP, thinks SEC s, pings every PING_EVERY s | counter | G |
 | `sdk-https` | `poc-sdk-https` | as `sdk`, over HTTPS (`TLS_INSECURE=1`) | counter | G |
 | `ballast256` | `poc-ballast256` | llmwaiter with 256 MiB, `GET /slow?sec=SEC` | counter (512Mi) | H |
 | `ballast1024` | `poc-ballast1024` | llmwaiter with 1 GiB, `GET /slow?sec=SEC` | poc-big (1536Mi) | H |
@@ -166,6 +168,26 @@ kubectl --context kind-kind -n poc-target logs deploy/slow -f
 
 Log timestamps are UTC. The examples below show the shape of each line. Your
 times, IPs, ids and hashes will differ.
+
+## Live demo
+
+```bash
+demos/llm-suspend-poc/demo.sh slow         # scenario A
+demos/llm-suspend-poc/demo.sh sdk-plain    # scenario P1
+demos/llm-suspend-poc/demo.sh control      # scenario D
+```
+
+`demo.sh` deploys nothing. It checks for ate-system with the holder, the
+counter pool, slowserver and the `poc.sh build` images, and prints what to run
+if one is missing. It creates a fresh actor (`demo-<scenario>-<time>`), starts
+it and suspends it 3 s (`SUSPEND_AFTER`) after its call starts. For `control`
+it resumes the actor by hand 20 s later (`CONTROL_WAIT`). While it runs it
+prints one timeline from the actor's state, the actor's log, the holder, the
+worker's `egress-handoff` lines, slowserver and ateapi. It ends with a
+three-line verdict (one request, `verify=ok`, resumed by the holder; for
+`control`, the expected failure) and deletes the actor. `SEC` defaults to 30
+here. `CONTEXT` and `REGISTRY` default to kind-kind and localhost:5001. Raw
+logs stay in `bin/llm-suspend-poc/demo/<actor>/`.
 
 ## Scenario A: suspend during the /slow wait
 
@@ -388,18 +410,22 @@ $P resume poc-sdk
 $P suspend poc-sdk
 ```
 
-slowserver sends a `ping` event every 5 s while it thinks. The call is plain
-HTTP, so the holder treats each ping as housekeeping and does not wake the
-actor, as in scenario P1. The actor stays suspended until the first text delta.
+slowserver sends a `ping` event every 5 s while it thinks. The `sdk` kind calls
+the cluster IP over plain HTTP (port 80), so the holder can read the SSE
+stream. Each ping logs `wake=false reason=housekeeping`, and the actor stays
+suspended until the first text delta (`wake=true reason=data`), as in scenario
+P1.
 
-`$P create sdk-https` makes the same call over HTTPS. The holder cannot read
-TLS, so it resumes the actor at the next ping, within 5 s of the suspend, as in
-scenario C. You can suspend again after each resume.
+`$P create sdk-https` makes the same call over HTTPS (port 443). The holder
+cannot read TLS (`proto=opaque`), so every ping wakes the actor
+(`wake=true reason=data`), within 5 s of the suspend. You can suspend again
+after each resume; each suspend gets one wake. `ATE_POC_WAKE=response-end`
+does not change this: on an opaque connection it falls back to first-byte.
 
 sdkclient:
 
 ```
-... sdkclient start anthropic=2.3.0 baseURL=http://10.96.137.20 startDelay=10.0s timeout=3600.0s maxRetries=0 ATE_POC_HOLD_EGRESS='1'
+... sdkclient start anthropic=2.3.0 baseURL=http://10.96.137.20 startDelay=10.0s timeout=3600.0s maxRetries=0 ATE_POC_HOLD_EGRESS='1' ATE_POC_WAKE=''
 ... call start seq=1 baseURL=http://10.96.137.20 model=claude-opus-5-5 headers={"x-poc-ping-every": "5", "x-poc-think-seconds": "60"}
 ... call conn seq=1 local=<actor-ip>:40112 remote=10.96.137.20:80
 ... call headers seq=1 status=200 requestId=req_poc_000007 after=0.012s
@@ -433,9 +459,9 @@ What to check:
   got every event, in order.
 - slowserver logs one `req start` for the call. With `max_retries=0`, a broken
   connection shows as `call error`, not as a quiet second request.
-- `sdk`: one resume, at the first text delta.
-- `sdk-https` with pings on: one resume per suspend, each within PING_EVERY
-  seconds.
+- `sdk`: one resume, at the first text delta, after one `housekeeping`
+  decision per ping.
+- `sdk-https` with pings on: one resume per suspend, each at the next ping.
 
 ## Scenario H: snapshot size
 
@@ -611,26 +637,47 @@ These scenarios test when the holder wakes a suspended actor. They need the
 holder change that reads `ATE_POC_WAKE`. The round 2 holder wakes the actor on
 any upstream byte or EOF, so it fails N, P2 and Q and logs no wake decisions.
 
-- Default (`first-byte`): the holder wakes the actor at the first upstream
-  byte on a parked connection.
+- Default (`first-byte`): the holder wakes the actor at the response head or
+  the first content event on a parked connection. SSE pings, keepalives and
+  `:` comments are housekeeping and never wake it.
 - `ATE_POC_WAKE=response-end` on the template container: the holder wakes the
-  actor only when the response in flight has fully arrived. That is the end of
-  a `Content-Length` body or the last chunk of a chunked body.
+  actor only when the response in flight has fully arrived (the end of a
+  `Content-Length`, chunked or close-delimited body), or at once on a non-2xx
+  status.
 - In both modes, the server closing a plain HTTP connection with no request
-  in flight does not wake the actor. A close or reset while a request waits
-  for its response does (`reason=truncated`).
-- Over TLS the holder cannot see requests, so it wakes the actor on any byte.
-  A server that closes an idle TLS connection first sends a close_notify
-  alert, and that wakes the actor. A reset wakes it too (`reason=reset`).
+  in flight does not wake the actor (`reason=eof-deferred`); the close reaches
+  the actor at its next resume. A close or reset while a request waits for its
+  response does wake it (`reason=truncated`).
+- Over TLS the holder cannot see requests (`proto=opaque`), so it wakes the
+  actor on any byte, pings included. `response-end` falls back to `first-byte`
+  and logs `wake tracking ... fallback=true` once. A server that closes an
+  idle TLS connection first sends a close_notify alert, and that wakes the
+  actor. A reset wakes it too (`reason=reset`).
 
 The holder can only follow HTTP framing in plain text, so these kinds use port
 80.
 
-For each event on a parked connection, the holder logs an
-`egress holder: wake decision` line. The holder logs JSON. The lines below are
-shortened to key=value, and the field names are a sketch: the holder change
-sets the exact ones. What matters is the event and `wake`. To see the decisions
-next to the other holder lines:
+For events on a parked connection the holder logs `holder wake decision`
+lines: every wake and every housekeeping event, and each other `wake=false`
+reason once per park. The holder logs JSON; the examples below are shortened
+to key=value, with ids cut and the `actor` field left out. The fields:
+
+- `id`, `actor`: the connection and its actor (atespace and name).
+- `wake`: whether the holder resumes the actor.
+- `reason`: `data` (bytes that are not housekeeping), `status` (a non-2xx
+  status line), `response-end`, `housekeeping` (a ping or comment),
+  `partial` (a response or event not complete yet), `eof-deferred`,
+  `truncated` or `reset` (see above).
+- `mode`: the mode in force, `first-byte` or `response-end`.
+- `proto`: `http` or `opaque`.
+- `from`: the bytes the actor had received at the park. `downEnd`: the bytes
+  received from the server so far. The holder holds `downEnd - from` for the
+  actor.
+- `upstreamEnded`: the server has closed its side.
+
+The `resume attempt` and `actor resumed` lines come when ResumeActor returns,
+so they follow `connection attached`. To see the decisions next to the other
+holder lines:
 
 ```bash
 kubectl --context kind-kind -n ate-system logs deploy/atenet-egress -c ext-proc |
@@ -667,12 +714,12 @@ The remote address is the holder, which dialed the server:
 Holder:
 
 ```
-connection opened   id=ab12... destination=10.96.80.5:80
-connection parked   id=ab12... upRecv=... downSent=... resume=false
-wake decision       id=ab12... mode=first-byte event=upstream-eof inFlight=false wake=false
+egress holder: connection opened   id=b044b8... destination=10.96.32.183:80 wake=first-byte
+egress holder: connection parked   id=b044b8... upRecv=106 downSent=65941 resume=false
+holder wake decision               id=b044b8... wake=false reason=eof-deferred mode=first-byte proto=http from=65941 downEnd=65941 upstreamEnded=true
                                   <- no resume attempt; the actor stays suspended
-connection attached id=ab12... downOffset=... upOffset=... replay=0    <- the manual resume
-connection closed   id=ab12...
+egress holder: connection attached id=b044b8... downOffset=65941 upOffset=106 replay=0    <- the manual resume
+egress holder: connection closed   id=b044b8...
 ```
 
 llmwaiter:
@@ -692,9 +739,11 @@ What to check:
 
 - slow-idle logs `conn closed while idle` while `$P state` shows the actor
   SUSPENDED.
-- The holder's decision for that EOF is `wake=false`. There is no
-  `resume attempt` or `actor resumed` until the manual resume, and ateapi logs
-  no ResumeActor from `spiffe://cluster.local/ns/ate-system/sa/atenet-egress`.
+- The holder's decision for that EOF is `wake=false reason=eof-deferred`,
+  with `from` equal to `downEnd`: the actor had already received every byte.
+  There is no `resume attempt` or `actor resumed` until the manual resume, and
+  ateapi logs no ResumeActor from
+  `spiffe://cluster.local/ns/ate-system/sa/atenet-egress`.
 - After the manual resume, llmwaiter logs `pool conn closed ... by=peer err=EOF`:
   the close reaches the client only then. There is no `call error`, because no
   call was in flight.
@@ -714,18 +763,22 @@ P1:
 $P create sdk-plain
 $P resume poc-sdk-plain
 # after "event seq=1 content_block_start":
-$P suspend poc-sdk-plain   # suspend again after each resume if you like
+$P suspend poc-sdk-plain
 ```
 
-Expect scenario G's result. Each ping wakes the actor, within 5 s of each
-suspend. The holder logs this for every suspend:
+Expect scenario G's result. The pings are housekeeping and do not wake the
+actor. It stays suspended until the first text delta, 60 s after the call
+started, and is woken once:
 
 ```
-connection parked   id=cd34... upRecv=... downSent=... resume=false
-wake decision       id=cd34... mode=first-byte event=data inFlight=true wake=true
-resume attempt      attempt=1 code=OK
-actor resumed       attempts=1
-connection attached id=cd34... replay=41
+egress holder: connection parked   id=591abc... upRecv=847 downSent=562 resume=false
+holder wake decision               id=591abc... wake=false reason=housekeeping mode=first-byte proto=http from=562 downEnd=603 upstreamEnded=false    <- ping n=1
+...                                                                                                                                                  <- one per ping
+holder wake decision               id=591abc... wake=false reason=housekeeping mode=first-byte proto=http from=562 downEnd=1013 upstreamEnded=false   <- ping n=11
+holder wake decision               id=591abc... wake=true reason=data mode=first-byte proto=http from=562 downEnd=1213 upstreamEnded=false           <- the first text delta
+egress holder: connection attached id=591abc... downOffset=562 upOffset=847 replay=1251
+egress holder resume attempt       attempt=1 code=OK
+egress holder: actor resumed       attempts=1
 ```
 
 sdkclient's start line shows `baseURL=http://slow.poc-target.svc.cluster.local`
@@ -745,13 +798,14 @@ $P suspend poc-sdk-plain-response-end
 Holder:
 
 ```
-connection parked   id=ef56... upRecv=... downSent=... resume=false
-wake decision       id=ef56... mode=response-end event=data inFlight=true wake=false     <- each ping, every 5 s
+egress holder: connection parked   id=f2d8c4... upRecv=847 downSent=562 resume=false
+holder wake decision               id=f2d8c4... wake=false reason=housekeeping mode=response-end proto=http from=562 downEnd=603 upstreamEnded=false    <- each ping, every 5 s
 ...
-wake decision       id=ef56... mode=response-end event=response-end wake=true            <- the last chunk, after message_stop
-resume attempt      attempt=1 code=OK
-actor resumed       attempts=1
-connection attached id=ef56... replay=...      <- every ping, delta and stop event since the park
+holder wake decision               id=f2d8c4... wake=false reason=partial mode=response-end proto=http from=562 downEnd=1213 upstreamEnded=false        <- the first text delta; later deltas log nothing
+holder wake decision               id=f2d8c4... wake=true reason=response-end mode=response-end proto=http from=562 downEnd=7698 upstreamEnded=false    <- the last chunk, after message_stop
+egress holder: connection attached id=f2d8c4... downOffset=562 upOffset=847 replay=7136    <- every ping, delta and stop event since the park
+egress holder resume attempt       attempt=1 code=OK
+egress holder: actor resumed       attempts=1
 ```
 
 sdkclient:
@@ -770,11 +824,13 @@ sdkclient:
 
 What to check:
 
-- P1: one resume per suspend, each at a ping.
+- P1: one `reason=housekeeping` decision per slowserver `ping n=... written`
+  line, and one `actor resumed`, at slowserver's `text start`.
 - P2: exactly one `actor resumed`, after slowserver's `text done` line.
   slowserver logs every `ping n=... written` while the actor stays SUSPENDED.
-- P2: the 32 deltas arrive within a few milliseconds of each other. In P1 they
-  are 50 ms apart, as slowserver sends them.
+- P2: the 32 deltas arrive within a few milliseconds of each other. In P1 only
+  the first few, held during the restore, arrive together; the rest are 50 ms
+  apart, as slowserver sends them.
 - Both: `verify=ok`, one `req start` and no `client went away`.
 
 ## Scenario Q: /stream, woken at the response end
@@ -793,11 +849,11 @@ started, do.
 Holder:
 
 ```
-connection parked   id=0a1b... upRecv=... downSent=... resume=false
-wake decision       id=0a1b... mode=response-end event=data inFlight=true wake=false     <- each line, every 5 s
-...
-wake decision       id=0a1b... mode=response-end event=response-end wake=true
-actor resumed       attempts=1
+egress holder: connection parked   id=36c81d... upRecv=111 downSent=441 resume=false
+holder wake decision               id=36c81d... wake=false reason=partial mode=response-end proto=http from=441 downEnd=535 upstreamEnded=false         <- the next line; later lines log nothing
+holder wake decision               id=36c81d... wake=true reason=response-end mode=response-end proto=http from=441 downEnd=1562 upstreamEnded=false   <- the last chunk
+egress holder: connection attached id=36c81d... downOffset=441 upOffset=111 replay=1121
+egress holder: actor resumed       attempts=1
 ```
 
 llmwaiter:
@@ -826,15 +882,15 @@ $P suspend poc-slow-response-end
 
 Scenario A's call with `ATE_POC_WAKE=response-end`. The server sends the
 headers and the 64 KiB body at once after 60 s. The holder wakes the actor once
-it has the whole `Content-Length` body. Reads before that may log
-`wake=false`:
+it has the whole `Content-Length` body. A read that ends before that logs
+`reason=partial`:
 
 ```
-connection parked   id=2c3d... upRecv=101 downSent=0 resume=false
-wake decision       id=2c3d... mode=response-end event=data inFlight=true wake=false     <- only if the body arrives in pieces
-wake decision       id=2c3d... mode=response-end event=response-end wake=true
-actor resumed       attempts=1
-connection attached id=2c3d... downOffset=0 upOffset=101 replay=65961
+egress holder: connection parked   id=83c58a... upRecv=101 downSent=0 resume=false
+holder wake decision               id=83c58a... wake=false reason=partial mode=response-end proto=http from=0 downEnd=32768 upstreamEnded=false        <- the first 32 KiB
+holder wake decision               id=83c58a... wake=true reason=response-end mode=response-end proto=http from=0 downEnd=65961 upstreamEnded=false
+egress holder: connection attached id=83c58a... downOffset=0 upOffset=101 replay=65961
+egress holder: actor resumed       attempts=1
 ```
 
 llmwaiter logs what it logs in scenario A, ending with `verify=ok`. The resume

@@ -274,7 +274,7 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	if err != nil {
 		return err
 	}
-	s.setHoldEgress(ctx, actorUID, p.holdEgress && egress != nil)
+	s.setHoldEgress(ctx, actorUID, p.holdEgress && egress != nil, p.holdWake)
 	// On failure, undo everything below that outlives the processes. This defer
 	// MUST stay registered first (right after PrepareEgress): defers run last
 	// in, first out, so it runs after the defers below have drained the

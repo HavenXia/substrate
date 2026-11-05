@@ -457,6 +457,9 @@ cmd_delete_big_pool() {
 need_actor() { [[ $# -ge 1 && -n "$1" ]] || die "usage: $0 $CMD <actor>"; }
 need_kind() { [[ $# -ge 1 && -n "$1" ]] || die "usage: $0 $CMD <kind>"; }
 
+# demo.sh sources this file for the helpers above.
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+
 CMD=${1:-}
 [[ $# -gt 0 ]] && shift
 case "$CMD" in

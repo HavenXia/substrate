@@ -193,15 +193,16 @@ func (s *AteWorkerService) runningVM(actorUID string) *runningActor {
 	return hosted.vm
 }
 
-// setHoldEgress records whether the actor's egress runs through the holder.
-func (s *AteWorkerService) setHoldEgress(ctx context.Context, actorUID string, hold bool) {
+// setHoldEgress records whether the actor's egress runs through the holder;
+// wake is the holder wake mode, logged only.
+func (s *AteWorkerService) setHoldEgress(ctx context.Context, actorUID string, hold bool, wake string) {
 	s.actorsMu.Lock()
 	if hosted, ok := s.actors[actorUID]; ok {
 		hosted.holdEgress = hold
 	}
 	s.actorsMu.Unlock()
 	if hold {
-		slog.InfoContext(ctx, "egress-handoff: actor egress runs in hold mode", slog.String("actorUID", actorUID))
+		slog.InfoContext(ctx, "egress-handoff: actor egress runs in hold mode", slog.String("actorUID", actorUID), slog.String("wake", wake))
 	}
 }
 
