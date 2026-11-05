@@ -1034,3 +1034,39 @@ func TestFreezeParksEachConnSeparately(t *testing.T) {
 	}
 	_ = frozen[0].Conn.Close()
 }
+
+// Conns parked at a replica that is gone each fail after a short dial, all
+// at once, so the restore is not held up once per conn.
+func TestAdoptGivesUpOnAGoneReplicaQuickly(t *testing.T) {
+	env := newHoldTestEnv(t)
+	proxy, _ := env.startProxy(t)
+	const goneAddr = "192.0.2.1:15443"
+	proxy.mu.Lock()
+	holder := proxy.active[testActorUID].holder
+	proxy.mu.Unlock()
+	holder.dialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address != goneAddr {
+			t.Errorf("dialed %s, want only the replica %s", address, goneAddr)
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	var conns []AdoptedConn
+	var apps []*net.TCPConn
+	for i := range 3 {
+		socket, app := socketPair(t)
+		conns = append(conns, AdoptedConn{ID: strconv.Itoa(i), Destination: holdTestDestination, Conn: socket, HolderAddr: goneAddr})
+		apps = append(apps, app)
+	}
+	start := time.Now()
+	if err := proxy.Adopt(testActorUID, conns); err == nil {
+		t.Fatal("Adopt at a gone replica succeeded")
+	}
+	if elapsed := time.Since(start); elapsed > 2*holderReplicaDialTimeout {
+		t.Errorf("Adopt took %v", elapsed)
+	}
+	for _, app := range apps {
+		expectEOF(t, app, "socket of a failed Adopt")
+	}
+}

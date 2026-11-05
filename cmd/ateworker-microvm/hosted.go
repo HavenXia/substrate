@@ -51,6 +51,9 @@ type hostedActor struct {
 	// memoryBytes is the actor's memory limit, what it books on the worker.
 	// Immutable after admission.
 	memoryBytes int64
+	// holdEgress is set when the actor's egress runs through the holder.
+	// POC: CheckpointWorkload requests carry no env to tell.
+	holdEgress bool
 }
 
 // admitActor reserves capacity before network setup. An actor that is already
@@ -188,6 +191,18 @@ func (s *AteWorkerService) runningVM(actorUID string) *runningActor {
 	s.actorsMu.RLock()
 	defer s.actorsMu.RUnlock()
 	return hosted.vm
+}
+
+// setHoldEgress records whether the actor's egress runs through the holder.
+func (s *AteWorkerService) setHoldEgress(ctx context.Context, actorUID string, hold bool) {
+	s.actorsMu.Lock()
+	if hosted, ok := s.actors[actorUID]; ok {
+		hosted.holdEgress = hold
+	}
+	s.actorsMu.Unlock()
+	if hold {
+		slog.InfoContext(ctx, "egress-handoff: actor egress runs in hold mode", slog.String("actorUID", actorUID))
+	}
 }
 
 // setGuestStats sets or clears the actor's stats target.

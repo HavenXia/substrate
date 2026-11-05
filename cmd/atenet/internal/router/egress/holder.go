@@ -54,6 +54,9 @@ const (
 	holderConnIDHeader     = "Ate-Conn-Id"
 	holderUpOffsetHeader   = "Ate-Up-Offset"
 	holderDownOffsetHeader = "Ate-Down-Offset"
+	// holderAddrHeader on an open response names the replica that owns the
+	// conn, so later requests for it reach that replica.
+	holderAddrHeader = "Ate-Holder-Addr"
 
 	holderOpOpen   = "open"
 	holderOpPark   = "park"
@@ -69,21 +72,40 @@ const (
 	holderTrimStep = 1 << 20
 )
 
+// DefaultHolderParkedTTL is how long a parked conn waits for its actor.
+const DefaultHolderParkedTTL = 30 * time.Minute
+
+// HolderConfig configures a Holder.
+type HolderConfig struct {
+	// ServingCertPath is the credential bundle the holder serves.
+	ServingCertPath string
+	// AdvertiseAddress is this replica's holder address, sent on open. Empty
+	// sends none, and atunnel keeps using the service address.
+	AdvertiseAddress string
+	// ParkedTTL is how long a parked conn waits for its actor; 0 means
+	// DefaultHolderParkedTTL.
+	ParkedTTL time.Duration
+}
+
 // Holder serves the holder protocol for hold-mode actors.
 type Holder struct {
-	handler   *Handler
-	tlsConfig *tls.Config
+	handler       *Handler
+	tlsConfig     *tls.Config
+	advertiseAddr string
 
 	// Tunables; NewHolder sets the SPEC values and tests shorten them.
-	parkWait          time.Duration
-	parkedTTL         time.Duration
-	retainCap         int
-	replayWindow      int64
-	resumeInterval    time.Duration
-	resumeBudget      time.Duration
-	resumeCallTimeout time.Duration
-	dialTimeout       time.Duration
-	requestTimeout    time.Duration
+	parkWait     time.Duration
+	parkedTTL    time.Duration
+	retainCap    int
+	replayWindow int64
+	// The resume retry delay starts at resumeBackoffInitial and doubles up to
+	// resumeBackoffMax.
+	resumeBackoffInitial time.Duration
+	resumeBackoffMax     time.Duration
+	resumeBudget         time.Duration
+	resumeCallTimeout    time.Duration
+	dialTimeout          time.Duration
+	requestTimeout       time.Duration
 
 	mu sync.Mutex
 	// ctx is Serve's context; resume loops derive from it.
@@ -92,30 +114,37 @@ type Holder struct {
 	resumes singleflight.Group
 }
 
-// NewHolder builds a holder that authenticates actors through handler and
-// serves the credential bundle at servingCertPath.
-func NewHolder(handler *Handler, servingCertPath string) *Holder {
+// NewHolder builds a holder that authenticates actors through handler.
+func NewHolder(handler *Handler, cfg HolderConfig) *Holder {
+	parkedTTL := cfg.ParkedTTL
+	if parkedTTL <= 0 {
+		parkedTTL = DefaultHolderParkedTTL
+	}
 	return &Holder{
-		handler: handler,
+		handler:       handler,
+		advertiseAddr: cfg.AdvertiseAddress,
 		tlsConfig: &tls.Config{
 			MinVersion:     tls.VersionTLS12,
-			GetCertificate: credbundle.Loader(servingCertPath),
+			GetCertificate: credbundle.Loader(cfg.ServingCertPath),
 			// The actor certificate is verified per request by
 			// verifyActorCertificate, against roots that may rotate.
 			ClientAuth: tls.RequireAnyClientCert,
 			NextProtos: []string{"http/1.1"},
 		},
-		parkWait:          5 * time.Second,
-		parkedTTL:         30 * time.Minute,
-		retainCap:         64 << 20,
-		replayWindow:      32 << 20,
-		resumeInterval:    time.Second,
-		resumeBudget:      10 * time.Minute,
-		resumeCallTimeout: 3 * time.Minute,
-		dialTimeout:       10 * time.Second,
-		requestTimeout:    10 * time.Second,
-		ctx:               context.Background(),
-		conns:             map[string]*heldConn{},
+		parkWait:     5 * time.Second,
+		parkedTTL:    parkedTTL,
+		retainCap:    64 << 20,
+		replayWindow: 32 << 20,
+		// The first retry comes soon: a resume that races the end of the
+		// checkpoint gets Aborted, and the checkpoint is about to finish.
+		resumeBackoffInitial: 100 * time.Millisecond,
+		resumeBackoffMax:     time.Second,
+		resumeBudget:         10 * time.Minute,
+		resumeCallTimeout:    3 * time.Minute,
+		dialTimeout:          10 * time.Second,
+		requestTimeout:       10 * time.Second,
+		ctx:                  context.Background(),
+		conns:                map[string]*heldConn{},
 	}
 }
 
@@ -177,7 +206,7 @@ func (s *Holder) Serve(ctx context.Context, lis net.Listener) error {
 	}
 	stop := context.AfterFunc(ctx, func() { _ = lis.Close() })
 	defer stop()
-	slog.InfoContext(ctx, "egress holder serving", slog.String("address", lis.Addr().String()))
+	slog.InfoContext(ctx, "egress holder serving", slog.String("address", lis.Addr().String()), slog.String("advertise", s.advertiseAddr))
 	var backoff time.Duration
 	for {
 		raw, err := lis.Accept()
@@ -338,7 +367,11 @@ func (s *Holder) open(ctx context.Context, att *attachment, req *http.Request, i
 	s.mu.Unlock()
 
 	go s.readUpstream(c)
-	if err := writeHolderResponse(att.tls, http.StatusOK); err != nil {
+	var respHeaders []string
+	if s.advertiseAddr != "" {
+		respHeaders = []string{holderAddrHeader, s.advertiseAddr}
+	}
+	if err := writeHolderResponse(att.tls, http.StatusOK, respHeaders...); err != nil {
 		s.abort(c, "writing open response", err)
 		att.abandon()
 		return
@@ -884,16 +917,21 @@ func (s *Holder) resumeLoop(ref resources.ActorRef) {
 	ctx := s.baseCtx()
 	log := slog.With(slog.Any("actor", ref))
 	deadline := time.Now().Add(s.resumeBudget)
+	backoff := s.resumeBackoffInitial
 	for attempt := 1; ; attempt++ {
 		if !s.holds(ref) {
 			// Every conn was dropped or expired; nothing to attach.
 			log.InfoContext(ctx, "egress holder: actor has no held connections; not resuming it", slog.Int("attempt", attempt))
 			return
 		}
+		start := time.Now()
 		callCtx, cancel := context.WithTimeout(ctx, s.resumeCallTimeout)
 		resp, err := s.handler.apiClient.ResumeActor(callCtx, &ateapi.ResumeActorRequest{Actor: ref.ToObjectRef()})
 		cancel()
-		switch code := status.Code(err); code {
+		code := status.Code(err)
+		log.InfoContext(ctx, "egress holder resume attempt", slog.Int("attempt", attempt), slog.String("code", code.String()),
+			slog.Duration("latency", time.Since(start)), slog.Any("err", err))
+		switch code {
 		case codes.OK:
 			log.InfoContext(ctx, "egress holder: actor resumed", slog.Int("attempts", attempt), slog.Bool("resumed", resp.GetResumed()))
 			return
@@ -902,11 +940,10 @@ func (s *Holder) resumeLoop(ref resources.ActorRef) {
 			s.closeParked(ref, "actor not found")
 			return
 		case codes.Aborted, codes.FailedPrecondition, codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted:
-			if !time.Now().Add(s.resumeInterval).Before(deadline) {
+			if !time.Now().Add(backoff).Before(deadline) {
 				log.ErrorContext(ctx, "egress holder: giving up resuming actor", slog.Int("attempts", attempt), slog.Any("err", err))
 				return
 			}
-			log.DebugContext(ctx, "egress holder: resume not done yet; retrying", slog.Int("attempt", attempt), slog.Any("err", err))
 		default:
 			log.ErrorContext(ctx, "egress holder: resume failed", slog.Int("attempts", attempt), slog.Any("err", err))
 			return
@@ -914,8 +951,9 @@ func (s *Holder) resumeLoop(ref resources.ActorRef) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(s.resumeInterval):
+		case <-time.After(backoff):
 		}
+		backoff = min(2*backoff, s.resumeBackoffMax)
 	}
 }
 

@@ -14,16 +14,21 @@
 
 // Command slowserver is the egress target of the suspend-on-egress POC. It
 // answers like a slow LLM API: /slow holds the request for a while and then
-// returns a verifiable body, /stream sends a line every few seconds.
+// returns a verifiable body, /stream sends a line every few seconds, and
+// POST /v1/messages is a fake Anthropic Messages API (see messages.go).
 //
 // /slow body: one JSON line (kind "slow", server timestamps, payload size and
 // sha256), then the payload itself. /stream body: JSON lines, the last of
 // which (kind "summary") carries the sha256 of every line before it.
+//
+// The same handlers are served over HTTP on --listen and over HTTPS on
+// --listen-tls, with a self-signed certificate generated at startup.
 package main
 
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -36,6 +41,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -45,14 +51,33 @@ const maxPayload = 64 << 20
 var requestSeq atomic.Int64
 
 func main() {
-	listen := flag.String("listen", ":8080", "listen address")
+	listen := flag.String("listen", ":8080", "HTTP listen address")
+	listenTLS := flag.String("listen-tls", ":8443", "HTTPS listen address; empty disables HTTPS")
+	tlsHosts := flag.String("tls-hosts", "localhost,127.0.0.1,slow,slow.poc-target,slow.poc-target.svc,slow.poc-target.svc.cluster.local",
+		"comma-separated DNS names and IPs for the self-signed certificate")
 	flag.Parse()
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds | log.LUTC)
 	log.SetOutput(os.Stdout)
 
+	mux := newMux()
+	if *listenTLS != "" {
+		cert, err := selfSignedCert(strings.Split(*tlsHosts, ","))
+		if err != nil {
+			log.Fatal(err)
+		}
+		tlsSrv := &http.Server{
+			Addr:              *listenTLS,
+			Handler:           mux,
+			ReadHeaderTimeout: 10 * time.Second,
+			TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert.tls}},
+		}
+		log.Printf("slowserver https listening on %s certSHA256=%s hosts=%s", *listenTLS, cert.sha256, *tlsHosts)
+		go func() { log.Fatal(tlsSrv.ListenAndServeTLS("", "")) }()
+	}
+
 	srv := &http.Server{
 		Addr:              *listen,
-		Handler:           newMux(),
+		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	log.Printf("slowserver listening on %s", *listen)
@@ -63,10 +88,11 @@ func newMux() http.Handler {
 	mux := http.NewServeMux()
 	// Not logged: the readiness probe would flood the log.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		io.WriteString(w, "ok\n")
+		_, _ = io.WriteString(w, "ok\n")
 	})
 	mux.Handle("GET /slow", logged(handleSlow))
 	mux.Handle("GET /stream", logged(handleStream))
+	mux.Handle("POST /v1/messages", logged(handleMessages))
 	return mux
 }
 

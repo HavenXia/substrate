@@ -1420,6 +1420,12 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: metadata.uid
+        # POC: the egress holder returns <POD_IP>:<holder port> on open, so
+        # atunnel sends later requests for a connection to this replica.
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
         - name: OTEL_RESOURCE_ATTRIBUTES
           value: k8s.namespace.name=$(POD_NAMESPACE),k8s.pod.name=$(POD_NAME),k8s.pod.uid=$(POD_UID),service.instance.id=$(POD_UID)
         # OTLP exporter settings shared by every control plane component; see

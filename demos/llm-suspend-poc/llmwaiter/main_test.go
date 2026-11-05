@@ -20,10 +20,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,7 +53,7 @@ func (b *syncBuffer) String() string {
 
 func testWaiter(url string) (*waiter, *syncBuffer) {
 	logs := &syncBuffer{}
-	return newWaiter(url, log.New(logs, "", 0)), logs
+	return newWaiter(url, nil, log.New(logs, "", 0)), logs
 }
 
 // slowBody builds a body in slowserver's /slow format.
@@ -185,5 +188,124 @@ func TestDurationEnv(t *testing.T) {
 	t.Setenv("START_DELAY", "soon")
 	if _, err := durationEnv("START_DELAY", 0); err == nil {
 		t.Error("START_DELAY=soon parsed")
+	}
+}
+
+// Each call of a round has its own connection and its own log lines, and
+// the calls really overlap: the server answers only once all have arrived.
+func TestRoundRunsCallsInParallelOnSeparateConnections(t *testing.T) {
+	const n = 3
+	var mu sync.Mutex
+	remotes := map[string]bool{}
+	arrived := make(chan struct{}, n)
+	all := make(chan struct{})
+	go func() {
+		for range n {
+			<-arrived
+		}
+		close(all)
+	}()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		remotes[r.RemoteAddr] = true
+		mu.Unlock()
+		arrived <- struct{}{}
+		select {
+		case <-all:
+		case <-time.After(5 * time.Second):
+			http.Error(w, "the calls did not overlap", http.StatusInternalServerError)
+			return
+		}
+		w.Write(slowBody([]byte(r.RemoteAddr), ""))
+	}))
+	defer srv.Close()
+
+	w, logs := testWaiter(srv.URL)
+	got := w.round(context.Background(), n)
+
+	out := logs.String()
+	for i, res := range got {
+		if res.Seq != i+1 || res.Verify != "ok" {
+			t.Errorf("call %d: %+v, want seq %d verify ok", i, res, i+1)
+		}
+		for _, want := range []string{fmt.Sprintf("call conn seq=%d local=", i+1), fmt.Sprintf("call done seq=%d status=200", i+1)} {
+			if !strings.Contains(out, want) {
+				t.Errorf("log missing %q:\n%s", want, out)
+			}
+		}
+	}
+	if len(remotes) != n {
+		t.Errorf("server saw %d connections, want %d: %v", len(remotes), n, remotes)
+	}
+	if !strings.Contains(out, "round done round=1 calls=3 ok=3 seqs=1,2,3") {
+		t.Errorf("no round summary:\n%s", out)
+	}
+
+	rec := httptest.NewRecorder()
+	w.statusHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+	var status struct {
+		Round []result `json:"round"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &status); err != nil || len(status.Round) != n {
+		t.Errorf("status round: %s (%v)", rec.Body, err)
+	}
+}
+
+func TestTLSTargets(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write(slowBody([]byte("over tls"), ""))
+	}))
+	defer srv.Close()
+	certSum := sha256.Sum256(srv.Certificate().Raw)
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name, insecure, caFile string
+		wantErr                string
+	}{
+		{name: "insecure", insecure: "1"},
+		{name: "ca file", caFile: caFile},
+		{name: "system roots", wantErr: "certificate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TLS_INSECURE", tc.insecure)
+			t.Setenv("TLS_CA_FILE", tc.caFile)
+			cfg, err := tlsConfigFromEnv()
+			if err != nil {
+				t.Fatal(err)
+			}
+			logs := &syncBuffer{}
+			got := newWaiter(srv.URL, cfg, log.New(logs, "", 0)).call(context.Background())
+			if tc.wantErr != "" {
+				if !strings.Contains(got.Error, tc.wantErr) {
+					t.Errorf("error %q, want one about the %s", got.Error, tc.wantErr)
+				}
+				return
+			}
+			if got.Verify != "ok" {
+				t.Errorf("result %+v, want verify ok", got)
+			}
+			if want := "peerCertSHA256=" + hex.EncodeToString(certSum[:]) + " err=<nil>"; !strings.Contains(logs.String(), want) {
+				t.Errorf("log missing %q:\n%s", want, logs)
+			}
+		})
+	}
+}
+
+func TestFillBallast(t *testing.T) {
+	t.Cleanup(func() { ballast = nil })
+	logs := &syncBuffer{}
+	fillBallast(2, log.New(logs, "", 0))
+	if len(ballast) != 2<<20 {
+		t.Fatalf("ballast is %d bytes, want %d", len(ballast), 2<<20)
+	}
+	if zeros := bytes.Count(ballast, []byte{0}); zeros > len(ballast)/100 {
+		t.Errorf("%d of %d ballast bytes are zero; want random bytes", zeros, len(ballast))
+	}
+	if !strings.Contains(logs.String(), "ballast mb=2 bytes=2097152 fill=random took=") {
+		t.Errorf("no ballast line:\n%s", logs)
 	}
 }

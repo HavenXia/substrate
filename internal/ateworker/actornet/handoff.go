@@ -29,9 +29,9 @@ import (
 )
 
 // HandoffTuple is one actor egress connection whose atunnel socket moves to
-// another gateway namespace. On the wire it is ActorVethIP:ActorPort ->
-// Original; atunnel's socket is ActorVethGateway:LocalPort ->
-// ActorVethIP:ActorPort.
+// another gateway namespace. On the wire, on the gVisor veth or the micro-VM
+// tap, it is ActorVethIP:ActorPort -> Original; atunnel's socket is
+// ActorVethGateway:LocalPort -> ActorVethIP:ActorPort.
 type HandoffTuple struct {
 	ActorPort, LocalPort uint16
 	Original             netip.AddrPort
@@ -190,7 +190,7 @@ func addHookChain(c *nftables.Conn, table *nftables.Table, hook *nftables.ChainH
 	})
 }
 
-// fromActorMatch matches the actor's packets as they arrive on the veth.
+// fromActorMatch matches the actor's packets as they arrive on the veth or tap.
 func fromActorMatch(t HandoffTuple) []expr.Any {
 	return tcpTupleMatch(handoffActorIP, t.Original.Addr().Unmap(), t.ActorPort, t.Original.Port())
 }

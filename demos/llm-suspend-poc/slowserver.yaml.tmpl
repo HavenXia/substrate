@@ -15,6 +15,8 @@
 # The egress target of the suspend-on-egress POC: a plain Deployment, not an
 # actor. poc.sh deploy-server fills in the IMAGE placeholder with the ko-built
 # digest. Shape copied from internal/e2e/fixtures/serverpod.yaml.tmpl.
+# Service port 80 is HTTP, 443 is HTTPS with a certificate the server
+# generates at startup.
 
 apiVersion: v1
 kind: Namespace
@@ -43,10 +45,12 @@ spec:
       containers:
       - name: slow
         image: ${IMAGE}
-        args: ["--listen=:8080"]
+        args: ["--listen=:8080", "--listen-tls=:8443"]
         ports:
         - name: serve
           containerPort: 8080
+        - name: serve-tls
+          containerPort: 8443
         readinessProbe:
           httpGet:
             path: /healthz
@@ -79,3 +83,6 @@ spec:
   - name: serve
     port: 80
     targetPort: 8080
+  - name: serve-tls
+    port: 443
+    targetPort: 8443

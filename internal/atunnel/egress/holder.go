@@ -40,6 +40,9 @@ const (
 	holderConnIDHeader     = "Ate-Conn-Id"
 	holderUpOffsetHeader   = "Ate-Up-Offset"
 	holderDownOffsetHeader = "Ate-Down-Offset"
+	// holderAddrHeader on an open response names the holder replica that owns
+	// the conn; park, attach and drop for it go there.
+	holderAddrHeader = "Ate-Holder-Addr"
 
 	holderOpOpen   = "open"
 	holderOpPark   = "park"
@@ -52,6 +55,9 @@ const (
 	holderExchangeTimeout = 15 * time.Second
 	// holderDropTimeout bounds the best-effort drop after a failed park.
 	holderDropTimeout = 5 * time.Second
+	// holderReplicaDialTimeout bounds the TCP connect to a conn's replica.
+	// A replica that is gone never answers, and its conns are lost anyway.
+	holderReplicaDialTimeout = 2 * time.Second
 )
 
 // HolderConfig configures a HolderClient.
@@ -61,6 +67,8 @@ type HolderConfig struct {
 }
 
 // HolderClient talks to the egress holder: one TLS connection per request.
+// Requests go to address unless the conn's replica address is known; the TLS
+// ServerName stays the same either way.
 type HolderClient struct {
 	address     string
 	tlsConfig   *tls.Config
@@ -109,10 +117,19 @@ func newConnID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// open asks the holder to dial destination and returns the data connection.
-func (h *HolderClient) open(ctx context.Context, id, destination string) (net.Conn, error) {
-	conn, _, err := h.exchange(ctx, holderOpOpen, id, destination, nil, true)
-	return conn, err
+// open asks the holder to dial destination. It returns the data connection
+// and the address of the replica that owns it, or "" if none was sent.
+func (h *HolderClient) open(ctx context.Context, id, destination string) (net.Conn, string, error) {
+	conn, resp, err := h.exchange(ctx, "", holderOpOpen, id, destination, nil, true)
+	if err != nil {
+		return nil, "", err
+	}
+	holderAddr := resp.Header.Get(holderAddrHeader)
+	if host, port, err := net.SplitHostPort(holderAddr); err != nil || host == "" || port == "" {
+		// Unusable or absent: the service address reaches a single replica.
+		holderAddr = ""
+	}
+	return conn, holderAddr, nil
 }
 
 // park asks the holder to keep the upstream open without a data connection.
@@ -120,8 +137,8 @@ func (h *HolderClient) open(ctx context.Context, id, destination string) (net.Co
 // EOF, never reached the actor, so it resumes the actor for them. It returns
 // the holder's down offset, which is at least the bytes the actor socket
 // accepted.
-func (h *HolderClient) park(ctx context.Context, id, destination string, upSent, downWritten int64) (int64, error) {
-	_, resp, err := h.exchange(ctx, holderOpPark, id, destination, map[string]string{
+func (h *HolderClient) park(ctx context.Context, holderAddr, id, destination string, upSent, downWritten int64) (int64, error) {
+	_, resp, err := h.exchange(ctx, holderAddr, holderOpPark, id, destination, map[string]string{
 		holderUpOffsetHeader:   strconv.FormatInt(upSent, 10),
 		holderDownOffsetHeader: strconv.FormatInt(downWritten, 10),
 	}, false)
@@ -133,8 +150,8 @@ func (h *HolderClient) park(ctx context.Context, id, destination string, upSent,
 
 // attach reconnects to a parked connection. The holder replays down bytes from
 // downWritten; its up offset must equal upSent.
-func (h *HolderClient) attach(ctx context.Context, id, destination string, downWritten, upSent int64) (net.Conn, error) {
-	conn, resp, err := h.exchange(ctx, holderOpAttach, id, destination, map[string]string{
+func (h *HolderClient) attach(ctx context.Context, holderAddr, id, destination string, downWritten, upSent int64) (net.Conn, error) {
+	conn, resp, err := h.exchange(ctx, holderAddr, holderOpAttach, id, destination, map[string]string{
 		holderDownOffsetHeader: strconv.FormatInt(downWritten, 10),
 		holderUpOffsetHeader:   strconv.FormatInt(upSent, 10),
 	}, true)
@@ -155,14 +172,15 @@ func (h *HolderClient) attach(ctx context.Context, id, destination string, downW
 
 // drop tells the holder a frozen connection will not be handed off, so it
 // closes the upstream.
-func (h *HolderClient) drop(ctx context.Context, id, destination string) error {
-	_, _, err := h.exchange(ctx, holderOpDrop, id, destination, nil, false)
+func (h *HolderClient) drop(ctx context.Context, holderAddr, id, destination string) error {
+	_, _, err := h.exchange(ctx, holderAddr, holderOpDrop, id, destination, nil, false)
 	return err
 }
 
-// exchange sends one holder request. With keep, a 200 leaves the connection
-// open as the data connection; otherwise it is closed.
-func (h *HolderClient) exchange(ctx context.Context, op, id, destination string, headers map[string]string, keep bool) (net.Conn, *http.Response, error) {
+// exchange sends one holder request to holderAddr, or to the service address
+// if it is empty. With keep, a 200 leaves the connection open as the data
+// connection; otherwise it is closed.
+func (h *HolderClient) exchange(ctx context.Context, holderAddr, op, id, destination string, headers map[string]string, keep bool) (net.Conn, *http.Response, error) {
 	if err := validateDestination(destination); err != nil {
 		return nil, nil, err
 	}
@@ -171,7 +189,15 @@ func (h *HolderClient) exchange(ctx context.Context, op, id, destination string,
 		ctx, cancel = context.WithTimeout(ctx, holderExchangeTimeout)
 		defer cancel()
 	}
-	rawConn, err := h.dialContext(ctx, "tcp", h.address)
+	dialCtx := ctx
+	if holderAddr == "" {
+		holderAddr = h.address
+	} else {
+		var cancel context.CancelFunc
+		dialCtx, cancel = context.WithTimeout(ctx, holderReplicaDialTimeout)
+		defer cancel()
+	}
+	rawConn, err := h.dialContext(dialCtx, "tcp", holderAddr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("egress: connecting to egress holder: %w", err)
 	}

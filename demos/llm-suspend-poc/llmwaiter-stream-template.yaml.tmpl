@@ -13,9 +13,10 @@
 # limitations under the License.
 
 # ActorTemplate (protojson-shaped ateapi.ActorTemplate) for scenario C:
-# GET /stream?sec=60&every=5, a line every 5 s, held across a suspend.
-# poc.sh create fills in the ATESPACE, VERSION, IMAGE (llmwaiter by digest)
-# and TARGET_HOST placeholders.
+# GET /stream?sec=${SEC}&every=${EVERY}, a line every EVERY seconds, held
+# across a suspend.
+# poc.sh create fills in the ATESPACE, VERSION, IMAGE (llmwaiter by digest),
+# TARGET_HOST, SEC (default 60) and EVERY (default 5) placeholders.
 metadata:
   atespace: ${ATESPACE}
   name: llmwait-stream-${VERSION}
@@ -31,7 +32,7 @@ containers:
   - name: ATE_POC_HOLD_EGRESS
     value: "1"
   - name: TARGET_URL
-    value: "http://${TARGET_HOST}/stream?sec=60&every=5"
+    value: "http://${TARGET_HOST}/stream?sec=${SEC}&every=${EVERY}"
   wakeupProbe:
     httpGet:
       path: /healthz

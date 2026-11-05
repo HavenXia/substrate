@@ -15,6 +15,7 @@
 package router
 
 import (
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -526,5 +527,44 @@ func TestSetOtlpCollectorClearsPreviousCollector(t *testing.T) {
 	}
 	if tr := x.buildTracing(); tr != nil {
 		t.Errorf("buildTracing() = %v, want nil after a rejected address", tr)
+	}
+}
+
+// POC: --holder-parked-ttl defaults to 30m and must be positive when the
+// holder runs.
+func TestHolderParkedTTLFlag(t *testing.T) {
+	parse := func(args ...string) routerConfig {
+		t.Helper()
+		var cfg routerConfig
+		fs := pflag.NewFlagSet("router", pflag.ContinueOnError)
+		bindRouterFlags(fs, &cfg)
+		if err := fs.Parse(append([]string{"--mode=egress"}, args...)); err != nil {
+			t.Fatal(err)
+		}
+		return cfg
+	}
+	if got := parse().HolderParkedTTL; got != 30*time.Minute {
+		t.Errorf("default --holder-parked-ttl = %v, want 30m", got)
+	}
+	if got := parse("--holder-parked-ttl=90s").HolderParkedTTL; got != 90*time.Second {
+		t.Errorf("--holder-parked-ttl=90s parsed as %v", got)
+	}
+	cfg := parse("--holder-listen-address=:15443", "--holder-parked-ttl=0s")
+	if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "--holder-parked-ttl") {
+		t.Errorf("validate with --holder-parked-ttl=0s = %v, want an error naming the flag", err)
+	}
+}
+
+// POC: the holder advertises the pod IP with its listener's port.
+func TestHolderAdvertiseAddress(t *testing.T) {
+	lis := &net.TCPAddr{IP: net.IPv6unspecified, Port: 15443}
+	for podIP, want := range map[string]string{
+		"10.244.0.7": "10.244.0.7:15443",
+		"fd00::7":    "[fd00::7]:15443",
+		"":           "",
+	} {
+		if got := holderAdvertiseAddress(podIP, lis); got != want {
+			t.Errorf("holderAdvertiseAddress(%q) = %q, want %q", podIP, got, want)
+		}
 	}
 }

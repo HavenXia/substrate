@@ -1,5 +1,3 @@
-//go:build linux
-
 // Copyright 2026 Google LLC
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,16 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
-
-// POC: suspend-on-egress. For an actor that opts in, a MEMORY checkpoint
-// parks its egress connections at the holder and dumps atunnel's actor-side
-// sockets with TCP_REPAIR into egress-handoff.json; restore recreates them in
-// the new gateway namespace and reattaches them to the holder.
+package egresshandoff
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -31,88 +23,24 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
 	"go.ate.dev/substrate/internal/ateworker/actornet"
 	"go.ate.dev/substrate/internal/atunnel/egress"
 	"go.ate.dev/substrate/internal/netns"
-	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/internal/tcprepair"
 	"golang.org/x/sys/unix"
 )
 
 const (
-	// holdEgressEnv opts an actor in when any template container sets it to 1.
-	holdEgressEnv         = "ATE_POC_HOLD_EGRESS"
-	egressHandoffFileName = "egress-handoff.json"
-	egressHandoffVersion  = 1
-	// egressFreezeTimeout bounds Freeze's wait for in-flight writes to the
-	// holder; each park reply has its own timeout.
-	egressFreezeTimeout = 30 * time.Second
-	// egressDropTimeout bounds telling the holder about connections that are
-	// not handed off.
-	egressDropTimeout = 5 * time.Second
+	// freezeTimeout bounds Freeze's wait for in-flight writes to the holder;
+	// each park reply has its own timeout.
+	freezeTimeout = 30 * time.Second
+	// dropTimeout bounds telling the holder about connections that are not
+	// handed off.
+	dropTimeout = 5 * time.Second
 )
-
-// holdEgressRequested reports whether any container's env has
-// ATE_POC_HOLD_EGRESS=1.
-func holdEgressRequested(spec *ateworkerpb.WorkloadSpec) bool {
-	for _, container := range spec.GetContainers() {
-		for _, env := range container.GetContainerSpec().GetEnv() {
-			if name, value, ok := strings.Cut(env, "="); ok && name == holdEgressEnv && value == "1" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// egressHandoff is the content of egress-handoff.json.
-type egressHandoff struct {
-	Version int                 `json:"version"`
-	Conns   []egressHandoffConn `json:"conns"`
-}
-
-type egressHandoffConn struct {
-	ID          string           `json:"id"`
-	Destination string           `json:"destination"`
-	UpSent      int64            `json:"upSent"`
-	DownWritten int64            `json:"downWritten"`
-	TCP         *tcprepair.State `json:"tcp"`
-}
-
-func writeEgressHandoff(dir string, handoff *egressHandoff) error {
-	data, err := json.Marshal(handoff)
-	if err != nil {
-		return err
-	}
-	path := filepath.Join(dir, egressHandoffFileName)
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		// a torn file must not ship
-		_ = os.Remove(path)
-		return err
-	}
-	return nil
-}
-
-// readEgressHandoff returns an error wrapping os.ErrNotExist if dir has no
-// handoff file.
-func readEgressHandoff(dir string) (*egressHandoff, error) {
-	data, err := os.ReadFile(filepath.Join(dir, egressHandoffFileName))
-	if err != nil {
-		return nil, err
-	}
-	var handoff egressHandoff
-	if err := json.Unmarshal(data, &handoff); err != nil {
-		return nil, fmt.Errorf("while parsing %s: %w", egressHandoffFileName, err)
-	}
-	if handoff.Version != egressHandoffVersion {
-		return nil, fmt.Errorf("%s has version %d, want %d", egressHandoffFileName, handoff.Version, egressHandoffVersion)
-	}
-	return &handoff, nil
-}
 
 // handoffTuple is the tuple LockHandoff and InstallHandoffNAT match. actor
 // and local are the ends of atunnel's socket.
@@ -145,9 +73,9 @@ func tupleAttr(t actornet.HandoffTuple) slog.Attr {
 		actornet.ActorVethIP, t.ActorPort, t.Original, actornet.ActorVethGateway, t.LocalPort))
 }
 
-// frozenEgress holds an actor's frozen egress connections from Freeze until
-// they are dumped after the sandbox checkpoint.
-type frozenEgress struct {
+// Frozen holds an actor's frozen egress connections from Freeze until they
+// are dumped after the sandbox checkpoint. A nil *Frozen does nothing.
+type Frozen struct {
 	actorUID string
 	// gatewayNS duplicates the gateway namespace handle, so it stays valid
 	// after the actor is unhosted.
@@ -156,15 +84,15 @@ type frozenEgress struct {
 	conns []egress.FrozenConn
 }
 
-// freezeEgress parks the actor's hold-mode connections at the holder and
-// drops atunnel's packets for them in the gateway namespace, so the kernel
-// sockets and the sandbox stay in step while the sandbox is saved. The
-// actor's packets still arrive and queue in the frozen sockets. It returns
-// nil if there is nothing to hand off; on any failure the connections close
-// as usual.
-func freezeEgress(ctx context.Context, proxy *egress.Proxy, actorUID string, gatewayNS netns.Handle) *frozenEgress {
+// Freeze parks the actor's hold-mode connections at the holder and drops
+// atunnel's packets for them in the gateway namespace, so the kernel sockets
+// and the sandbox stay in step while the sandbox is saved. The actor's
+// packets still arrive and queue in the frozen sockets. Call it before
+// tunnel.Deactivate. It returns nil if there is nothing to hand off; on any
+// failure the connections close as usual.
+func Freeze(ctx context.Context, proxy *egress.Proxy, actorUID string, gatewayNS netns.Handle) *Frozen {
 	start := time.Now()
-	freezeCtx, cancel := context.WithTimeout(ctx, egressFreezeTimeout)
+	freezeCtx, cancel := context.WithTimeout(ctx, freezeTimeout)
 	conns, err := proxy.Freeze(freezeCtx, actorUID)
 	cancel()
 	if err != nil {
@@ -174,7 +102,7 @@ func freezeEgress(ctx context.Context, proxy *egress.Proxy, actorUID string, gat
 	}
 	slog.InfoContext(ctx, "egress-handoff: froze egress connections",
 		slog.String("actorUID", actorUID), slog.Int("conns", len(conns)), slog.Duration("elapsed", time.Since(start)))
-	f := &frozenEgress{actorUID: actorUID, gatewayNS: -1}
+	f := &Frozen{actorUID: actorUID, gatewayNS: -1}
 	var tuples []actornet.HandoffTuple
 	var failed []egress.FrozenConn
 	for _, c := range conns {
@@ -193,6 +121,7 @@ func freezeEgress(ctx context.Context, proxy *egress.Proxy, actorUID string, gat
 		}
 		slog.InfoContext(ctx, "egress-handoff: frozen connection",
 			slog.String("actorUID", actorUID), slog.String("connID", c.ID), slog.String("destination", c.Destination),
+			slog.String("holderAddr", c.HolderAddr),
 			slog.Int64("upSent", c.UpSent), slog.Int64("downWritten", c.DownWritten), tupleAttr(tuple))
 		f.conns = append(f.conns, c)
 		tuples = append(tuples, tuple)
@@ -213,7 +142,7 @@ func freezeEgress(ctx context.Context, proxy *egress.Proxy, actorUID string, gat
 		slog.WarnContext(ctx, "egress-handoff: lock failed; closing connections",
 			slog.String("actorUID", actorUID), slog.Any("err", err))
 		f.closeConns(ctx)
-		f.release()
+		f.Release()
 		return nil
 	}
 	slog.InfoContext(ctx, "egress-handoff: locked connections in the gateway namespace",
@@ -221,12 +150,15 @@ func freezeEgress(ctx context.Context, proxy *egress.Proxy, actorUID string, gat
 	return f
 }
 
-// dump runs once the sandbox is gone. It dumps every frozen socket, which
-// closes it silently, and writes the handoff file into dir. A socket that
-// cannot be dumped is closed as usual and left out.
-func (f *frozenEgress) dump(ctx context.Context, dir string) {
+// Dump runs once the sandbox is saved and can no longer send. It dumps every
+// frozen socket, which closes it silently, and writes the handoff file into
+// dir. A socket that cannot be dumped is closed as usual and left out.
+func (f *Frozen) Dump(ctx context.Context, dir string) {
+	if f == nil {
+		return
+	}
 	start := time.Now()
-	handoff := egressHandoff{Version: egressHandoffVersion}
+	handoff := handoffFile{Version: fileVersion}
 	var failed, dumped []egress.FrozenConn
 	defer func() { closeAndDrop(ctx, f.actorUID, failed) }()
 	for _, c := range f.conns {
@@ -244,8 +176,9 @@ func (f *frozenEgress) dump(ctx context.Context, dir string) {
 			slog.Uint64("sendSeq", uint64(st.SendSeq)), slog.Uint64("recvSeq", uint64(st.RecvSeq)),
 			slog.Int("sendQueue", len(st.SendQueue)), slog.Uint64("unsent", uint64(st.Unsent)),
 			slog.Int("recvQueue", len(st.RecvQueue)))
-		handoff.Conns = append(handoff.Conns, egressHandoffConn{
-			ID: c.ID, Destination: c.Destination, UpSent: c.UpSent, DownWritten: c.DownWritten, TCP: st,
+		handoff.Conns = append(handoff.Conns, handoffConn{
+			ID: c.ID, Destination: c.Destination, HolderAddr: c.HolderAddr,
+			UpSent: c.UpSent, DownWritten: c.DownWritten, TCP: st,
 		})
 		dumped = append(dumped, c)
 	}
@@ -255,7 +188,7 @@ func (f *frozenEgress) dump(ctx context.Context, dir string) {
 			slog.String("actorUID", f.actorUID))
 		return
 	}
-	if err := writeEgressHandoff(dir, &handoff); err != nil {
+	if err := writeFile(dir, &handoff); err != nil {
 		// POC: the sandbox is already saved; its connections reset after restore.
 		slog.WarnContext(ctx, "egress-handoff: writing the handoff file failed",
 			slog.String("actorUID", f.actorUID), slog.Any("err", err))
@@ -263,14 +196,14 @@ func (f *frozenEgress) dump(ctx context.Context, dir string) {
 		return
 	}
 	slog.InfoContext(ctx, "egress-handoff: wrote handoff file",
-		slog.String("actorUID", f.actorUID), slog.String("path", filepath.Join(dir, egressHandoffFileName)),
+		slog.String("actorUID", f.actorUID), slog.String("path", filepath.Join(dir, FileName)),
 		slog.Int("conns", len(handoff.Conns)), slog.Duration("elapsed", time.Since(start)))
 }
 
-// abort undoes freezeEgress after a failed checkpoint: the actor may keep
-// running, so its connections close as usual.
-func (f *frozenEgress) abort(ctx context.Context) {
-	if len(f.conns) == 0 {
+// Abort undoes Freeze after a failed checkpoint: the actor may keep running,
+// so its connections close as usual.
+func (f *Frozen) Abort(ctx context.Context) {
+	if f == nil || len(f.conns) == 0 {
 		return
 	}
 	if err := actornet.UnlockHandoff(f.gatewayNS); err != nil {
@@ -282,7 +215,15 @@ func (f *frozenEgress) abort(ctx context.Context) {
 	f.closeConns(ctx)
 }
 
-func (f *frozenEgress) closeConns(ctx context.Context) {
+// Release closes the duplicated gateway namespace handle.
+func (f *Frozen) Release() {
+	if f != nil && f.gatewayNS >= 0 {
+		_ = f.gatewayNS.Close()
+		f.gatewayNS = -1
+	}
+}
+
+func (f *Frozen) closeConns(ctx context.Context) {
 	for _, c := range f.conns {
 		slog.InfoContext(ctx, "egress-handoff: closing frozen connection",
 			slog.String("actorUID", f.actorUID), slog.String("connID", c.ID))
@@ -297,7 +238,7 @@ func closeAndDrop(ctx context.Context, actorUID string, conns []egress.FrozenCon
 	if len(conns) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), egressDropTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dropTimeout)
 	defer cancel()
 	var wg sync.WaitGroup
 	for _, c := range conns {
@@ -312,28 +253,38 @@ func closeAndDrop(ctx context.Context, actorUID string, conns []egress.FrozenCon
 	wg.Wait()
 }
 
-func (f *frozenEgress) release() {
-	if f.gatewayNS >= 0 {
-		_ = f.gatewayNS.Close()
-		f.gatewayNS = -1
-	}
-}
-
-// restoredEgress holds sockets recreated from a handoff file until atunnel
-// adopts them.
-type restoredEgress struct {
+// Restored holds sockets recreated from a handoff file until atunnel adopts
+// them. A nil *Restored does nothing.
+type Restored struct {
 	actorUID  string
 	gatewayNS netns.Handle
-	conns     []egress.AdoptedConn
+	// locked means the handoff lock drops the connections' packets.
+	locked bool
+	kicked bool
+	conns  []egress.AdoptedConn
 }
 
-// restoreEgress recreates the sockets in dir's handoff file in the new
-// gateway namespace, with their packets dropped until adopt. It returns nil
-// if there is no file or nothing could be restored. A connection that cannot
-// be restored is left out; the actor sees it reset.
-func restoreEgress(ctx context.Context, actorUID string, gatewayNS netns.Handle, dir string) *restoredEgress {
+// Restore recreates the sockets in dir's handoff file in the new gateway
+// namespace, with their packets dropped until Kick or Adopt. Use it when the
+// actor address belongs to the host kernel until the sandbox takes it over
+// (gVisor's eth0), which would reset the connections. It returns nil if there
+// is no file or nothing could be restored. A connection that cannot be
+// restored is left out; the actor sees it reset.
+func Restore(ctx context.Context, actorUID string, gatewayNS netns.Handle, dir string) *Restored {
+	return restore(ctx, actorUID, gatewayNS, dir, true)
+}
+
+// RestoreUnlocked is Restore without the lock, for a micro-VM: its guest owns
+// the actor address behind a tap, and sends and receives nothing until it is
+// resumed. Call it before resuming the guest, whose TCP timers fire as soon
+// as it runs; Kick once it runs; Adopt once its egress is active.
+func RestoreUnlocked(ctx context.Context, actorUID string, gatewayNS netns.Handle, dir string) *Restored {
+	return restore(ctx, actorUID, gatewayNS, dir, false)
+}
+
+func restore(ctx context.Context, actorUID string, gatewayNS netns.Handle, dir string, lock bool) *Restored {
 	start := time.Now()
-	handoff, err := readEgressHandoff(dir)
+	handoff, err := readFile(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		slog.InfoContext(ctx, "egress-handoff: no handoff file", slog.String("actorUID", actorUID))
 		return nil
@@ -343,7 +294,7 @@ func restoreEgress(ctx context.Context, actorUID string, gatewayNS netns.Handle,
 			slog.String("actorUID", actorUID), slog.Any("err", err))
 		return nil
 	}
-	var conns []egressHandoffConn
+	var conns []handoffConn
 	var tuples []actornet.HandoffTuple
 	for _, c := range handoff.Conns {
 		if c.TCP == nil {
@@ -363,22 +314,29 @@ func restoreEgress(ctx context.Context, actorUID string, gatewayNS netns.Handle,
 	if len(conns) == 0 {
 		return nil
 	}
-	if err := actornet.LockHandoff(gatewayNS, tuples); err != nil {
-		slog.WarnContext(ctx, "egress-handoff: lock failed; connections reset",
-			slog.String("actorUID", actorUID), slog.Any("err", err))
-		return nil
+	if lock {
+		if err := actornet.LockHandoff(gatewayNS, tuples); err != nil {
+			slog.WarnContext(ctx, "egress-handoff: lock failed; connections reset",
+				slog.String("actorUID", actorUID), slog.Any("err", err))
+			return nil
+		}
 	}
 	if err := actornet.InstallHandoffNAT(gatewayNS, tuples); err != nil {
 		slog.WarnContext(ctx, "egress-handoff: NAT failed; connections reset",
 			slog.String("actorUID", actorUID), slog.Any("err", err))
-		if err := actornet.UnlockHandoff(gatewayNS); err != nil {
-			slog.WarnContext(ctx, "egress-handoff: unlock failed", slog.String("actorUID", actorUID), slog.Any("err", err))
+		if lock {
+			if err := actornet.UnlockHandoff(gatewayNS); err != nil {
+				slog.WarnContext(ctx, "egress-handoff: unlock failed", slog.String("actorUID", actorUID), slog.Any("err", err))
+			}
 		}
 		return nil
 	}
-	slog.InfoContext(ctx, "egress-handoff: locked connections and installed NAT in the gateway namespace",
-		slog.String("actorUID", actorUID), slog.Int("conns", len(tuples)))
-	r := &restoredEgress{actorUID: actorUID, gatewayNS: gatewayNS}
+	msg := "egress-handoff: installed NAT in the gateway namespace"
+	if lock {
+		msg = "egress-handoff: locked connections and installed NAT in the gateway namespace"
+	}
+	slog.InfoContext(ctx, msg, slog.String("actorUID", actorUID), slog.Int("conns", len(tuples)))
+	r := &Restored{actorUID: actorUID, gatewayNS: gatewayNS, locked: lock}
 	for i, c := range conns {
 		conn, tail, err := tcprepair.Restore(ctx, gatewayNS, c.TCP)
 		if err != nil {
@@ -388,44 +346,61 @@ func restoreEgress(ctx context.Context, actorUID string, gatewayNS netns.Handle,
 		}
 		slog.InfoContext(ctx, "egress-handoff: restored connection",
 			slog.String("actorUID", actorUID), slog.String("connID", c.ID), slog.String("destination", c.Destination),
+			slog.String("holderAddr", c.HolderAddr),
 			slog.Int64("upSent", c.UpSent), slog.Int64("downWritten", c.DownWritten), tupleAttr(tuples[i]),
 			slog.Uint64("sendSeq", uint64(c.TCP.SendSeq)), slog.Uint64("recvSeq", uint64(c.TCP.RecvSeq)),
 			slog.Int("sendQueue", len(c.TCP.SendQueue)), slog.Int("unsentTail", len(tail)),
 			slog.Int("recvQueue", len(c.TCP.RecvQueue)))
 		r.conns = append(r.conns, egress.AdoptedConn{
-			ID: c.ID, Destination: c.Destination, Conn: conn,
+			ID: c.ID, Destination: c.Destination, HolderAddr: c.HolderAddr, Conn: conn,
 			UpSent: c.UpSent, DownWritten: c.DownWritten, UnsentTail: tail,
 		})
 	}
 	slog.InfoContext(ctx, "egress-handoff: restored sockets",
 		slog.String("actorUID", actorUID), slog.Int("restored", len(r.conns)), slog.Int("inFile", len(handoff.Conns)),
 		slog.Duration("elapsed", time.Since(start)))
-	// Returned even if empty, so adopt removes the lock.
+	// Returned even if empty, so Kick removes the lock.
 	return r
 }
 
-// adopt runs once the sandbox is restored: it lets the connections' packets
-// through, makes the actor acknowledge right away, and hands the sockets to
-// atunnel, which attaches them to the holder.
-func (r *restoredEgress) adopt(ctx context.Context, proxy *egress.Proxy) {
-	if err := actornet.UnlockHandoff(r.gatewayNS); err != nil {
-		slog.WarnContext(ctx, "egress-handoff: unlock failed", slog.String("actorUID", r.actorUID), slog.Any("err", err))
-	} else {
-		slog.InfoContext(ctx, "egress-handoff: unlocked connections", slog.String("actorUID", r.actorUID))
-	}
-	conns := r.conns
-	r.conns = nil
-	if len(conns) == 0 {
+// Kick runs once the sandbox owns the actor's side again: it lets the
+// connections' packets through and makes the actor acknowledge right away.
+// Adopt calls it if the caller has not.
+func (r *Restored) Kick(ctx context.Context) {
+	if r == nil || r.kicked {
 		return
 	}
+	r.kicked = true
+	if r.locked {
+		if err := actornet.UnlockHandoff(r.gatewayNS); err != nil {
+			slog.WarnContext(ctx, "egress-handoff: unlock failed", slog.String("actorUID", r.actorUID), slog.Any("err", err))
+		} else {
+			slog.InfoContext(ctx, "egress-handoff: unlocked connections", slog.String("actorUID", r.actorUID))
+		}
+		r.locked = false
+	}
 	// Before Adopt: a write while Kick has repair mode on fails.
-	for _, c := range conns {
+	for _, c := range r.conns {
 		if err := tcprepair.Kick(c.Conn); err != nil {
 			slog.WarnContext(ctx, "egress-handoff: kick failed",
 				slog.String("actorUID", r.actorUID), slog.String("connID", c.ID), slog.Any("err", err))
 			continue
 		}
 		slog.InfoContext(ctx, "egress-handoff: kicked connection", slog.String("actorUID", r.actorUID), slog.String("connID", c.ID))
+	}
+}
+
+// Adopt runs once the sandbox is restored and its egress is active: it hands
+// the sockets to atunnel, which attaches them to the holder.
+func (r *Restored) Adopt(ctx context.Context, proxy *egress.Proxy) {
+	if r == nil {
+		return
+	}
+	r.Kick(ctx)
+	conns := r.conns
+	r.conns = nil
+	if len(conns) == 0 {
+		return
 	}
 	for _, c := range conns {
 		slog.InfoContext(ctx, "egress-handoff: adopting connection",
@@ -440,8 +415,12 @@ func (r *restoredEgress) adopt(ctx context.Context, proxy *egress.Proxy) {
 	slog.InfoContext(ctx, "egress-handoff: adopted connections", slog.String("actorUID", r.actorUID), slog.Int("conns", len(conns)))
 }
 
-// close closes the sockets adopt never took, after a failed restore.
-func (r *restoredEgress) close(ctx context.Context) {
+// Close closes the sockets Adopt never took, after a failed restore. The
+// holder keeps the connections parked for a retry.
+func (r *Restored) Close(ctx context.Context) {
+	if r == nil {
+		return
+	}
 	for _, c := range r.conns {
 		slog.InfoContext(ctx, "egress-handoff: restore failed; closing restored connection",
 			slog.String("actorUID", r.actorUID), slog.String("connID", c.ID))

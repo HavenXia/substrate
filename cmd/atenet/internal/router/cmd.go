@@ -83,6 +83,7 @@ func bindRouterFlags(fs *pflag.FlagSet, cfg *routerConfig) {
 	// POC: egress holder for hold-mode actors.
 	fs.StringVar(&cfg.HolderListenAddr, "holder-listen-address", "", "Egress mode only (POC). Address the egress holder listens on, e.g. :15443. Empty disables the holder")
 	fs.StringVar(&cfg.HolderServingCert, "holder-serving-cert", "/run/servicedns.podcert.ate.dev/credential-bundle.pem", "Egress mode only (POC). Credential bundle the egress holder serves")
+	fs.DurationVar(&cfg.HolderParkedTTL, "holder-parked-ttl", egress.DefaultHolderParkedTTL, "Egress mode only (POC). How long the egress holder keeps a parked connection open for its suspended actor before closing it")
 
 	fs.DurationVar(&cfg.EgressPolicyCacheTTL, "egress-policy-cache-ttl", egress.DefaultPolicyCacheTTL, "How long the egress gateway keeps acting on an actor's EgressPolicy before fetching it from ateapi again, which bounds the lag between a policy change and its effect on new requests. 0 disables the cache (concurrent callouts for one actor still share a fetch)")
 

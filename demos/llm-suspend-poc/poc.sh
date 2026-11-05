@@ -14,18 +14,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Driver for the suspend-on-egress POC on the kind cluster. See README.md.
+# Driver for the suspend-on-egress POC on a kind cluster. See README.md.
 #
 # Usage: demos/llm-suspend-poc/poc.sh <command> [args]
 #
-#   build                 build bin/kubectl-ate; ko-build slowserver and
-#                         llmwaiter and record their digests
+#   build [all|go|sdk]    go: build bin/kubectl-ate, ko-build slowserver and
+#                         llmwaiter; sdk: docker buildx sdkclient; all (the
+#                         default): both. Digests go to $STATE_DIR/images.env.
 #   deploy-server         apply slowserver (namespace poc-target, Deployment
-#                         and Service "slow")
-#   create                atespace, three templates with a fresh version
-#                         suffix, actors poc-slow, poc-stream, poc-control,
-#                         each with an allow-all-HTTP egress policy; nothing
-#                         is resumed
+#                         and Service "slow", HTTP on 80 and HTTPS on 443)
+#   create [kind...]      atespace, one template per kind with a fresh
+#                         version suffix, actor poc-<kind> with an
+#                         allow-all-HTTP egress policy; nothing is resumed.
+#                         Default kinds: base. Kinds:
+#                           base     = slow stream control
+#                           extra    = https concurrent ballast256 sdk
+#                           ballast1024 (needs deploy-big-pool)
+#                           microvm  = microvm-slow microvm-stream
+#                                      microvm-control microvm-sdk
+#   render <kind>         print the template create would use for kind
 #   state <actor>         state, worker pod, node, uid, template
 #   logs <actor> [flags]  kubectl ate logs actor (default flags: -f)
 #   suspend <actor>       record the hosting worker, then suspend
@@ -33,26 +40,58 @@
 #   resume <actor>
 #   worker <actor>        <namespace>/<pod> hosting the actor, or the one
 #                         recorded at its last suspend
-#   kill-worker <actor>   delete that worker pod
+#   kill-worker <actor>   delete that worker pod, in whichever pool it is
+#   deploy-big-pool       a one-worker 1792Mi gVisor pool (poc-big) for
+#                         ballast1024, on the counter pool's worker image
+#   delete-big-pool
 #
-# Environment: KUBECTL_CONTEXT (default kind-kind), ATESPACE (default poc),
-# TARGET_HOST (default: the slow Service's cluster IP), KO (default ~/go/bin/ko),
-# KATE_BIN (default bin/kubectl-ate), STATE_DIR (default bin/llm-suspend-poc).
+# Environment:
+#   CONTEXT       kube context (default $KUBECTL_CONTEXT, else kind-kind)
+#   REGISTRY      image registry (default $KO_DOCKER_REPO, else localhost:5001)
+#   PLATFORM      image platform (default $KO_DEFAULTPLATFORMS, else linux/arm64)
+#   DOCKER_HOST   passed through to docker buildx as it is
+#   SEC           call length in seconds for create and render (default 60):
+#                 /slow?sec=, /stream?sec=, the SDK's think time
+#   EVERY         /stream line interval (default 5)
+#   PING_EVERY    SSE ping interval for the sdk kinds (default 5; 0 = none)
+#   ATESPACE      default poc
+#   TARGET_HOST   default: the slow Service's cluster IP
+#   VERSION       template name suffix (default MMDD-HHMMSS)
+#   WORKER_IMAGE  worker image for deploy-big-pool (default: the counter pool's)
+#   KO            default ~/go/bin/ko
+#   KATE_BIN      default bin/kubectl-ate
+#   STATE_DIR     default bin/llm-suspend-poc for kind-kind, else
+#                 bin/llm-suspend-poc/<context>
+#
+# The Lima micro-VM cluster: REGISTRY=localhost:5002 CONTEXT=kind-microvm
+# DOCKER_HOST=<its docker socket> demos/llm-suspend-poc/poc.sh ...
 
 set -o errexit -o nounset -o pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
-CTX=${KUBECTL_CONTEXT:-kind-kind}
+CTX=${CONTEXT:-${KUBECTL_CONTEXT:-kind-kind}}
+REGISTRY=${REGISTRY:-${KO_DOCKER_REPO:-localhost:5001}}
+PLATFORM=${PLATFORM:-${KO_DEFAULTPLATFORMS:-linux/arm64}}
 ATESPACE=${ATESPACE:-poc}
-# /bin/ is gitignored, so nothing here gets snapshotted.
-STATE_DIR=${STATE_DIR:-$ROOT/bin/llm-suspend-poc}
+SEC=${SEC:-60}
+EVERY=${EVERY:-5}
+PING_EVERY=${PING_EVERY:-5}
+# /bin/ is gitignored, so nothing here gets snapshotted. One state dir per
+# cluster; kind-kind keeps the path round 1 used.
+if [[ -z "${STATE_DIR:-}" ]]; then
+  STATE_DIR=$ROOT/bin/llm-suspend-poc
+  [[ "$CTX" == kind-kind ]] || STATE_DIR=$STATE_DIR/$CTX
+fi
 IMAGES_ENV="$STATE_DIR/images.env"
 KATE_BIN=${KATE_BIN:-$ROOT/bin/kubectl-ate}
 TARGET_NS=poc-target
 TARGET_SVC=slow
-# <actor>:<template kind>
-ACTORS="poc-slow:slow poc-stream:stream poc-control:control"
+BIG_NS=poc-big
+BIG_POOL=big
+BASE_KINDS="slow stream control"
+EXTRA_KINDS="https concurrent ballast256 sdk"
+MICROVM_KINDS="microvm-slow microvm-stream microvm-control microvm-sdk"
 
 ALLOW_ALL_HTTP='rules:
 - http: {hostnames: ["*"], ports: {all: {}}}'
@@ -71,10 +110,22 @@ kate() {
   "$KATE_BIN" --context "$CTX" "$@"
 }
 
+# read_images: SERVER_IMAGE, ACTOR_IMAGE and SDK_IMAGE from images.env, each
+# empty if not built yet.
+read_images() {
+  SERVER_IMAGE="" ACTOR_IMAGE="" SDK_IMAGE=""
+  # shellcheck disable=SC1090
+  [[ ! -f "$IMAGES_ENV" ]] || source "$IMAGES_ENV"
+}
+
 load_images() {
   [[ -f "$IMAGES_ENV" ]] || die "no $IMAGES_ENV; run: $0 build"
-  # shellcheck disable=SC1090
-  source "$IMAGES_ENV"
+  read_images
+  local ref
+  for ref in "$SERVER_IMAGE" "$ACTOR_IMAGE" "$SDK_IMAGE"; do
+    [[ -z "$ref" || "$ref" == "$REGISTRY/"* ]] ||
+      die "$IMAGES_ENV has $ref, not an image in REGISTRY=$REGISTRY; run: $0 build"
+  done
 }
 
 # render <file> KEY=VALUE...: replace each ${KEY} in file.
@@ -95,30 +146,55 @@ render() {
 
 ko_build() {
   # From the repo root so .ko.yaml applies.
-  (cd "$ROOT" && KO_DOCKER_REPO="${KO_DOCKER_REPO:-localhost:5001}" \
-    KO_DEFAULTPLATFORMS="${KO_DEFAULTPLATFORMS:-linux/arm64}" \
+  (cd "$ROOT" && KO_DOCKER_REPO="$REGISTRY" KO_DEFAULTPLATFORMS="$PLATFORM" \
     "${KO:-$HOME/go/bin/ko}" build --base-import-paths "$1" | tail -n 1)
 }
 
+# buildx_build <name> <dir>: build and push dir's Dockerfile, print the
+# digest-pinned ref. Same flags as ate-setup's Dockerfile images.
+buildx_build() {
+  local name=$1 dir=$2 meta digest
+  meta=$(mktemp "${TMPDIR:-/tmp}/llm-suspend-poc-buildx.XXXXXX")
+  echo "building $name with docker buildx (DOCKER_HOST=${DOCKER_HOST:-unset})" >&2
+  if ! docker buildx build --platform="$PLATFORM" --push --metadata-file "$meta" \
+    -t "$REGISTRY/$name:poc-$(date +%Y%m%d-%H%M%S)" "$dir" >&2; then
+    rm -f "${meta:?}"
+    die "$name: docker buildx build --push failed"
+  fi
+  digest=$(jq -r '."containerimage.digest" // empty' "$meta")
+  rm -f "${meta:?}"
+  [[ "$digest" == sha256:* ]] || die "$name: docker buildx wrote no containerimage.digest"
+  echo "$REGISTRY/$name@$digest"
+}
+
 cmd_build() {
+  local what=${1:-all}
+  case "$what" in all | go | sdk) ;; *) die "usage: $0 build [all|go|sdk]" ;; esac
   mkdir -p "$STATE_DIR"
-  build_kate
-  local server actor
-  server=$(ko_build ./demos/llm-suspend-poc/slowserver)
-  actor=$(ko_build ./demos/llm-suspend-poc/llmwaiter)
-  [[ "$server" == *@sha256:* ]] || die "slowserver: ko printed no digest ref: $server"
-  [[ "$actor" == *@sha256:* ]] || die "llmwaiter: ko printed no digest ref: $actor"
-  printf 'SERVER_IMAGE=%s\nACTOR_IMAGE=%s\n' "$server" "$actor" >"$IMAGES_ENV"
-  echo "SERVER_IMAGE=$server"
-  echo "ACTOR_IMAGE=$actor"
+  read_images
+  if [[ "$what" != sdk ]]; then
+    build_kate
+    SERVER_IMAGE=$(ko_build ./demos/llm-suspend-poc/slowserver)
+    ACTOR_IMAGE=$(ko_build ./demos/llm-suspend-poc/llmwaiter)
+    [[ "$SERVER_IMAGE" == *@sha256:* ]] || die "slowserver: ko printed no digest ref: $SERVER_IMAGE"
+    [[ "$ACTOR_IMAGE" == *@sha256:* ]] || die "llmwaiter: ko printed no digest ref: $ACTOR_IMAGE"
+  fi
+  if [[ "$what" != go ]]; then
+    SDK_IMAGE=$(buildx_build llm-suspend-sdkclient "$HERE/sdkclient")
+  fi
+  printf 'SERVER_IMAGE=%s\nACTOR_IMAGE=%s\nSDK_IMAGE=%s\n' "$SERVER_IMAGE" "$ACTOR_IMAGE" "$SDK_IMAGE" >"$IMAGES_ENV"
+  cat "$IMAGES_ENV"
   echo "recorded in $IMAGES_ENV"
 }
 
 cmd_deploy_server() {
   load_images
+  [[ -n "$SERVER_IMAGE" ]] || die "no SERVER_IMAGE in $IMAGES_ENV; run: $0 build go"
   render "$HERE/slowserver.yaml.tmpl" IMAGE="$SERVER_IMAGE" | k apply -f -
   k -n "$TARGET_NS" rollout status "deploy/$TARGET_SVC" --timeout=180s
-  echo "slowserver at http://$(k -n "$TARGET_NS" get svc "$TARGET_SVC" -o jsonpath='{.spec.clusterIP}')/"
+  local ip
+  ip=$(k -n "$TARGET_NS" get svc "$TARGET_SVC" -o jsonpath='{.spec.clusterIP}')
+  echo "slowserver at http://$ip/ and https://$ip/"
 }
 
 # not_found <stderr text>: whether a kubectl-ate error was NotFound.
@@ -148,37 +224,120 @@ delete_actor_if_exists() {
   die "actor $actor still exists 120s after delete"
 }
 
+# expand_kinds <kind or group>...: the template kinds, one per line.
+expand_kinds() {
+  local a
+  for a in "$@"; do
+    # shellcheck disable=SC2086 # the kind lists split on spaces
+    case "$a" in
+      base) printf '%s\n' $BASE_KINDS ;;
+      extra) printf '%s\n' $EXTRA_KINDS ;;
+      microvm) printf '%s\n' $MICROVM_KINDS ;;
+      *) printf '%s\n' "$a" ;;
+    esac
+  done
+}
+
+# template_file <kind>: llmwaiter-<kind> or sdkclient-<kind>, whichever exists.
+template_file() {
+  local f
+  for f in "$HERE/llmwaiter-$1-template.yaml.tmpl" "$HERE/sdkclient-$1-template.yaml.tmpl"; do
+    if [[ -f "$f" ]]; then
+      echo "$f"
+      return 0
+    fi
+  done
+  die "unknown kind $1; run $0 with no arguments for the list"
+}
+
+# template_name <rendered file>: its metadata.name.
+template_name() {
+  awk '/^metadata:/ { m = 1; next } m && /^  name: / { print $2; exit }' "$1"
+}
+
+target_host() {
+  if [[ -n "${TARGET_HOST:-}" ]]; then
+    echo "$TARGET_HOST"
+    return 0
+  fi
+  k -n "$TARGET_NS" get svc "$TARGET_SVC" -o jsonpath='{.spec.clusterIP}' ||
+    die "no Service $TARGET_NS/$TARGET_SVC; run: $0 deploy-server"
+}
+
+check_seconds() { [[ "$2" =~ ^[0-9]+([.][0-9]+)?$ ]] || die "$1=$2: want a number of seconds"; }
+
+# check_kinds <kind>...: die on an unknown kind or a bad SEC, EVERY or
+# PING_EVERY before anything is written.
+check_kinds() {
+  local kind
+  for kind in "$@"; do
+    template_file "$kind" >/dev/null
+  done
+  check_seconds SEC "$SEC"
+  check_seconds EVERY "$EVERY"
+  check_seconds PING_EVERY "$PING_EVERY"
+}
+
+# render_kind <kind> <version> <host>: the rendered template on stdout.
+render_kind() {
+  local kind=$1 version=$2 host=$3 file image
+  file=$(template_file "$kind")
+  case "$(basename "$file")" in
+    sdkclient-*)
+      image=$SDK_IMAGE
+      [[ -n "$image" ]] || die "no SDK_IMAGE in $IMAGES_ENV; run: $0 build sdk"
+      ;;
+    *)
+      image=$ACTOR_IMAGE
+      [[ -n "$image" ]] || die "no ACTOR_IMAGE in $IMAGES_ENV; run: $0 build go"
+      ;;
+  esac
+  render "$file" ATESPACE="$ATESPACE" VERSION="$version" IMAGE="$image" TARGET_HOST="$host" \
+    SEC="$SEC" EVERY="$EVERY" PING_EVERY="$PING_EVERY"
+}
+
+cmd_render() {
+  load_images
+  check_kinds "$1"
+  local host
+  host=$(target_host)
+  render_kind "$1" "${VERSION:-render}" "$host"
+}
+
 cmd_create() {
   load_images
   mkdir -p "$STATE_DIR"
-  local host=${TARGET_HOST:-}
-  if [[ -z "$host" ]]; then
-    host=$(k -n "$TARGET_NS" get svc "$TARGET_SVC" -o jsonpath='{.spec.clusterIP}') ||
-      die "no Service $TARGET_NS/$TARGET_SVC; run: $0 deploy-server"
-  fi
-  local version=${VERSION:-$(date +%m%d-%H%M%S)}
-  local out pair actor kind template file
+  [[ $# -gt 0 ]] || set -- base
+  local host version kinds out kind actor template file
+  host=$(target_host)
+  version=${VERSION:-$(date +%m%d-%H%M%S)}
+  kinds=$(expand_kinds "$@")
+  # shellcheck disable=SC2086 # one kind per word
+  check_kinds $kinds
+
+  # Render every kind first, so a bad one creates nothing.
+  for kind in $kinds; do
+    render_kind "$kind" "$version" "$host" >"$STATE_DIR/template-$kind-$version.yaml"
+  done
 
   if ! out=$(kate get atespace "$ATESPACE" 2>&1); then
     not_found "$out" || die "get atespace $ATESPACE: $out"
     kate create atespace "$ATESPACE"
   fi
 
-  for pair in $ACTORS; do
-    actor=${pair%%:*}
-    kind=${pair#*:}
-    template="llmwait-$kind-$version"
-    file="$STATE_DIR/$template.yaml"
-    render "$HERE/llmwaiter-$kind-template.yaml.tmpl" \
-      ATESPACE="$ATESPACE" VERSION="$version" IMAGE="$ACTOR_IMAGE" TARGET_HOST="$host" >"$file"
+  for kind in $kinds; do
+    actor="poc-$kind"
+    file="$STATE_DIR/template-$kind-$version.yaml"
+    template=$(template_name "$file")
     kate create actor-template -f "$file" >/dev/null
     delete_actor_if_exists "$actor"
     kate create actor "$actor" -a "$ATESPACE" --template "$template" >/dev/null
     printf '%s\n' "$ALLOW_ALL_HTTP" | kate create egress-policy "$actor" -a "$ATESPACE" -f - >/dev/null
-    rm -f "$STATE_DIR/$actor.lastworker"
+    rm -f "${STATE_DIR:?}/${actor:?}.lastworker"
     echo "actor $ATESPACE/$actor  template $template  ($file)"
   done
-  echo "target: http://$host/   nothing is resumed yet; see README.md for the scenarios"
+  echo "target: $host (http 80, https 443)  SEC=$SEC EVERY=$EVERY PING_EVERY=$PING_EVERY"
+  echo "nothing is resumed yet; see README.md for the scenarios"
 }
 
 # worker_of <actor>: "<namespace>/<pod>" of the hosting worker, or empty.
@@ -248,14 +407,40 @@ cmd_kill_worker() {
   k -n "$ns" get pods -o wide
 }
 
+cmd_deploy_big_pool() {
+  local image=${WORKER_IMAGE:-}
+  if [[ -z "$image" ]]; then
+    image=$(k -n ate-demo-counter get workerpool counter -o jsonpath='{.spec.workerImage}') ||
+      die "no WorkerPool ate-demo-counter/counter to copy the worker image from; set WORKER_IMAGE"
+  fi
+  [[ -n "$image" ]] || die "ate-demo-counter/counter has no workerImage; set WORKER_IMAGE"
+  echo "worker image: $image"
+  render "$HERE/bigpool.yaml.tmpl" WORKER_IMAGE="$image" | k apply -f -
+  # The controller creates the Deployment a moment after the pool.
+  for _ in $(seq 1 30); do
+    k -n "$BIG_NS" get "deploy/$BIG_POOL" >/dev/null 2>&1 && break
+    sleep 2
+  done
+  k -n "$BIG_NS" rollout status "deploy/$BIG_POOL" --timeout=10m
+}
+
+cmd_delete_big_pool() {
+  k -n "$BIG_NS" delete workerpool "$BIG_POOL" --ignore-not-found
+  k delete namespace "$BIG_NS" --ignore-not-found
+}
+
 need_actor() { [[ $# -ge 1 && -n "$1" ]] || die "usage: $0 $CMD <actor>"; }
+need_kind() { [[ $# -ge 1 && -n "$1" ]] || die "usage: $0 $CMD <kind>"; }
 
 CMD=${1:-}
 [[ $# -gt 0 ]] && shift
 case "$CMD" in
-  build) cmd_build ;;
+  build) cmd_build "$@" ;;
   deploy-server) cmd_deploy_server ;;
-  create) cmd_create ;;
+  create) cmd_create "$@" ;;
+  render) need_kind "$@"; cmd_render "$1" ;;
+  deploy-big-pool) cmd_deploy_big_pool ;;
+  delete-big-pool) cmd_delete_big_pool ;;
   state) need_actor "$@"; cmd_state "$1" ;;
   logs) need_actor "$@"; cmd_logs "$@" ;;
   suspend) need_actor "$@"; cmd_suspend "$1" ;;
@@ -263,7 +448,7 @@ case "$CMD" in
   worker) need_actor "$@"; cmd_worker "$1" ;;
   kill-worker) need_actor "$@"; cmd_kill_worker "$1" ;;
   *)
-    sed -n '/^# Usage:/,/^# Environment:/p' "$0" | sed -e 's/^# \{0,1\}//' -e '$d'
+    sed -n '/^# Usage:/,/^$/p' "$0" | sed -e 's/^# \{0,1\}//' -e '$d'
     exit 2
     ;;
 esac

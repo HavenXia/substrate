@@ -44,6 +44,7 @@ import (
 	"go.ate.dev/substrate/internal/ateworker"
 	"go.ate.dev/substrate/internal/ateworker/actornet"
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
+	"go.ate.dev/substrate/internal/ateworker/egresshandoff"
 	"go.ate.dev/substrate/internal/ateworker/memborrow"
 	"go.ate.dev/substrate/internal/ateworker/phaselog"
 	"go.ate.dev/substrate/internal/ateworker/pid1"
@@ -696,7 +697,7 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 	//   * Correct runsc version is downloaded and placed on disk.
 	//   * The OCI bundles of the application containers are set up.
 
-	holdEgress := holdEgressRequested(req.GetSpec())
+	holdEgress := egresshandoff.Requested(req.GetSpec())
 	egress, err := s.tunnel.PrepareEgressHold(ctx, workerstats.ActorAttributionFromRequest(req), req.GetEgressGateway(), holdEgress)
 	if err != nil {
 		return nil, err
@@ -854,21 +855,21 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 
 	// POC: a MEMORY checkpoint of a hold-mode actor hands its egress
 	// connections over instead of closing them in Deactivate.
-	var handoff *frozenEgress
+	var handoff *egresshandoff.Frozen
 	if h := s.lookupActor(req.GetActorUid()); h != nil && h.holdEgress && fidelity == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
 		s.actorsMu.RLock()
 		network := h.network
 		s.actorsMu.RUnlock()
 		if network != nil {
-			handoff = freezeEgress(ctx, s.tunnel.Egress, req.GetActorUid(), network.Network.GatewayNetNS)
+			handoff = egresshandoff.Freeze(ctx, s.tunnel.Egress, req.GetActorUid(), network.Network.GatewayNetNS)
 		}
 	}
 	if handoff != nil {
 		defer func() {
 			if err != nil {
-				handoff.abort(ctx)
+				handoff.Abort(ctx)
 			}
-			handoff.release()
+			handoff.Release()
 		}()
 	}
 
@@ -993,7 +994,7 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 			// POC: before terminate unhosts the actor, and before the listing
 			// below picks up the handoff file.
 			if handoff != nil {
-				handoff.dump(ctx, checkpointPath)
+				handoff.Dump(ctx, checkpointPath)
 			}
 			timing.checkpoint = lap(&tLast)
 			return nil
@@ -1204,7 +1205,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	//   * The OCI bundles of the application containers are set up.
 	//   * Checkpoint downloaded and placed on disk
 
-	holdEgress := holdEgressRequested(req.GetSpec())
+	holdEgress := egresshandoff.Requested(req.GetSpec())
 	egress, err := s.tunnel.PrepareEgressHold(ctx, attribution, req.GetEgressGateway(), holdEgress)
 	timing.egressPrepare = lap(&tLast)
 	if err != nil {
@@ -1268,10 +1269,10 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	// POC: recreate handed-off egress sockets before runsc create, while the
 	// new gateway namespace has nothing that could answer for them. Only a
 	// MEMORY restore brings back the actor's side of these connections.
-	var handoff *restoredEgress
+	var handoff *egresshandoff.Restored
 	if holdEgress && egress != nil {
 		if fidelity == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
-			handoff = restoreEgress(ctx, attribution.UID, hosted.network.Network.GatewayNetNS, checkpointDir)
+			handoff = egresshandoff.Restore(ctx, attribution.UID, hosted.network.Network.GatewayNetNS, checkpointDir)
 		} else {
 			slog.InfoContext(ctx, "egress-handoff: not a MEMORY restore; ignoring any handoff file",
 				slog.String("actorUID", attribution.UID), slog.String("fidelity", fidelity.String()))
@@ -1281,7 +1282,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 		// Runs ahead of the cleanup above, which removes the namespace.
 		defer func() {
 			if retErr != nil {
-				handoff.close(ctx)
+				handoff.Close(ctx)
 			}
 		}()
 	}
@@ -1365,7 +1366,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	// POC: the sandbox owns the actor's side again; let the handed-off
 	// connections through and resume relaying them.
 	if handoff != nil {
-		handoff.adopt(ctx, s.tunnel.Egress)
+		handoff.Adopt(ctx, s.tunnel.Egress)
 	}
 
 	// Block until every wakeup-probe-enabled container reports 200.

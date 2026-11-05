@@ -34,6 +34,7 @@ import (
 
 	"go.ate.dev/substrate/internal/ateworker/actornet"
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
+	"go.ate.dev/substrate/internal/ateworker/egresshandoff"
 
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/ch"
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/kata"
@@ -159,6 +160,7 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 		assetPaths:       req.GetRuntimeAssetPaths(),
 		egressGateway:    req.GetEgressGateway(),
 		size:             sizing.FromLimits(req.GetResources().GetLimits()),
+		holdEgress:       egresshandoff.Requested(req.GetSpec()),
 	}
 	restoreDir := p.actorDirs.GetRestoreDir()
 	durableDir := p.actorDirs.GetDurableDirVolumeMountsDir()
@@ -177,6 +179,11 @@ func (s *AteWorkerService) RestoreWorkload(ctx context.Context, req *ateworkerpb
 	resumesGuest := includesMemory(req.GetFidelity())
 	if _, err := s.hostActor(ctx, attribution, resumesGuest, p.size.MemoryBytes); err != nil {
 		return nil, err
+	}
+	if p.holdEgress && !resumesGuest {
+		// POC: a cold boot has no actor side to hand the connections back to.
+		slog.InfoContext(ctx, "egress-handoff: not a MEMORY restore; ignoring any handoff file",
+			slog.String("actorUID", attribution.UID), slog.String("fidelity", req.GetFidelity().String()))
 	}
 	defer func() {
 		if retErr != nil {
@@ -262,10 +269,11 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	}
 
 	rr := s.resolveRuntime(p.assetPaths)
-	egress, err := s.tunnel.PrepareEgress(ctx, p.attribution(), p.egressGateway)
+	egress, err := s.tunnel.PrepareEgressHold(ctx, p.attribution(), p.egressGateway, p.holdEgress)
 	if err != nil {
 		return err
 	}
+	s.setHoldEgress(ctx, actorUID, p.holdEgress && egress != nil)
 	// On failure, undo everything below that outlives the processes. This defer
 	// MUST stay registered first (right after PrepareEgress): defers run last
 	// in, first out, so it runs after the defers below have drained the
@@ -431,10 +439,24 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	// failure after this point costs a re-download of the snapshot on retry.
 	maybeDropStagedMemoryImage(ctx, restoreDir, memMode, preserveRestoreDir)
 	dropActorSnapshotCacheAsync(restoreDir, memMode == ch.MemRestoreEager)
+	// POC: recreate handed-off egress sockets before the guest runs, since
+	// its TCP timers fire as soon as it resumes. The guest owns its address
+	// behind the tap, so nothing here can reset them and no lock is needed.
+	var handoff *egresshandoff.Restored
+	if p.holdEgress && egress != nil {
+		handoff = egresshandoff.RestoreUnlocked(ctx, actorUID, s.sandboxNetNS(actorUID), restoreDir)
+	}
+	defer func() {
+		if retErr != nil {
+			handoff.Close(ctx)
+		}
+	}()
 	if err := client.Resume(ctx); err != nil {
 		return restoreGuestReadyError(ctx, "resuming restored guest", err)
 	}
 	tResume := time.Now()
+	// POC: the guest runs; have it acknowledge the handed-off connections.
+	handoff.Kick(ctx)
 
 	// One kata-agent connection serves this whole activation: the CRNG reseed below,
 	// then log forwarding and guest stats. As on cold boot, not reaching the agent
@@ -478,6 +500,8 @@ func (s *AteWorkerService) restoreMemoryFidelity(ctx context.Context, p actorBoo
 	if err := s.tunnel.ActivateEgress(p.attribution(), egress); err != nil {
 		return err
 	}
+	// POC: egress is open; resume relaying the handed-off connections.
+	handoff.Adopt(ctx, s.tunnel.Egress)
 	tReseeded := time.Now()
 
 	// Block until every wakeup-probe-enabled container reports 200.

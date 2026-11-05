@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"os/signal"
 	"strconv"
 	"syscall"
@@ -376,12 +377,16 @@ func (s *RouterServer) Run(ctx context.Context) error {
 // the router, so ext_proc keeps serving.
 // POC: hold-mode actors only.
 func (s *RouterServer) startHolder(ctx context.Context, g *errgroup.Group, handler *egress.Handler) {
-	holder := egress.NewHolder(handler, s.cfg.HolderServingCert)
 	lis, err := net.Listen("tcp", s.cfg.HolderListenAddr)
 	if err != nil {
 		slog.ErrorContext(ctx, "egress holder disabled: listen failed", slog.String("address", s.cfg.HolderListenAddr), slog.Any("err", err))
 		return
 	}
+	holder := egress.NewHolder(handler, egress.HolderConfig{
+		ServingCertPath:  s.cfg.HolderServingCert,
+		AdvertiseAddress: holderAdvertiseAddress(os.Getenv("POD_IP"), lis.Addr()),
+		ParkedTTL:        s.cfg.HolderParkedTTL,
+	})
 	g.Go(func() error {
 		defer lis.Close()
 		if err := holder.Serve(ctx, lis); err != nil {
@@ -389,6 +394,17 @@ func (s *RouterServer) startHolder(ctx context.Context, g *errgroup.Group, handl
 		}
 		return nil
 	})
+}
+
+// holderAdvertiseAddress is podIP with the holder listener's port, or empty
+// without a pod IP.
+// POC: POD_IP comes from a status.podIP fieldRef on the ext-proc container.
+func holderAdvertiseAddress(podIP string, lis net.Addr) string {
+	tcp, ok := lis.(*net.TCPAddr)
+	if podIP == "" || !ok {
+		return ""
+	}
+	return net.JoinHostPort(podIP, strconv.Itoa(tcp.Port))
 }
 
 // setOtlpCollector points Envoy's tracer at the configured collector, and

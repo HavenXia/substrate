@@ -34,6 +34,7 @@ import (
 
 	"go.ate.dev/substrate/internal/ateworker/actornet"
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
+	"go.ate.dev/substrate/internal/ateworker/egresshandoff"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/ch"
@@ -269,6 +270,7 @@ func (s *AteWorkerService) RunWorkload(ctx context.Context, req *ateworkerpb.Run
 		assetPaths:       req.GetRuntimeAssetPaths(),
 		egressGateway:    req.GetEgressGateway(),
 		size:             sizing.FromLimits(req.GetResources().GetLimits()),
+		holdEgress:       egresshandoff.Requested(req.GetSpec()),
 	}
 
 	attribution := p.actorAttribution()
@@ -323,6 +325,10 @@ type actorBootParams struct {
 	// from it instead of starting from a pristine dir. A ROOTFS restore sets it
 	// to the restore dir.
 	rootfsUpperSnapshotDir string
+	// holdEgress sends the actor's egress through the holder, so a MEMORY
+	// checkpoint can hand its connections over. POC: set by
+	// ATE_POC_HOLD_EGRESS=1 on a template container.
+	holdEgress bool
 }
 
 func (p actorBootParams) attribution() resources.ActorAttribution {
@@ -398,10 +404,11 @@ func (s *AteWorkerService) coldBootActor(ctx context.Context, p actorBootParams)
 		return fmt.Errorf("ateworker-microvm requires %q and %q asset paths", assetKernel, assetImage)
 	}
 	rr := s.resolveRuntime(paths)
-	egress, err := s.tunnel.PrepareEgress(ctx, p.attribution(), p.egressGateway)
+	egress, err := s.tunnel.PrepareEgressHold(ctx, p.attribution(), p.egressGateway, p.holdEgress)
 	if err != nil {
 		return err
 	}
+	s.setHoldEgress(ctx, actorUID, p.holdEgress && egress != nil)
 
 	// Networking (host side): the actor's own namespace. The tap is built below
 	// (after the VM exists) so its FDs are fresh. The caller unhosts on final

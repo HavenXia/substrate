@@ -1,0 +1,103 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package egresshandoff carries an actor's egress connections across a MEMORY
+// checkpoint and restore.
+//
+// POC: suspend-on-egress. For an actor that opts in, the checkpoint parks its
+// egress connections at the holder and dumps atunnel's actor-side sockets
+// with TCP_REPAIR into egress-handoff.json; the restore recreates them in the
+// new gateway namespace and reattaches them to the holder. The gVisor and
+// micro-VM workers both use it.
+package egresshandoff
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"go.ate.dev/substrate/internal/proto/ateworkerpb"
+	"go.ate.dev/substrate/internal/tcprepair"
+)
+
+const (
+	// EnvName opts an actor in when any template container sets it to 1.
+	EnvName = "ATE_POC_HOLD_EGRESS"
+	// FileName is written at the top of the checkpoint dir, so the snapshot
+	// ships it.
+	FileName    = "egress-handoff.json"
+	fileVersion = 1
+)
+
+// Requested reports whether any container's env has ATE_POC_HOLD_EGRESS=1.
+func Requested(spec *ateworkerpb.WorkloadSpec) bool {
+	for _, container := range spec.GetContainers() {
+		for _, env := range container.GetContainerSpec().GetEnv() {
+			if name, value, ok := strings.Cut(env, "="); ok && name == EnvName && value == "1" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// handoffFile is the content of egress-handoff.json.
+type handoffFile struct {
+	Version int           `json:"version"`
+	Conns   []handoffConn `json:"conns"`
+}
+
+type handoffConn struct {
+	ID          string `json:"id"`
+	Destination string `json:"destination"`
+	// HolderAddr is the holder that owns the connection; empty means the
+	// default holder.
+	HolderAddr  string           `json:"holderAddr,omitempty"`
+	UpSent      int64            `json:"upSent"`
+	DownWritten int64            `json:"downWritten"`
+	TCP         *tcprepair.State `json:"tcp"`
+}
+
+func writeFile(dir string, handoff *handoffFile) error {
+	data, err := json.Marshal(handoff)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, FileName)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		// a torn file must not ship
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
+}
+
+// readFile returns an error wrapping os.ErrNotExist if dir has no handoff
+// file.
+func readFile(dir string) (*handoffFile, error) {
+	data, err := os.ReadFile(filepath.Join(dir, FileName))
+	if err != nil {
+		return nil, err
+	}
+	var handoff handoffFile
+	if err := json.Unmarshal(data, &handoff); err != nil {
+		return nil, fmt.Errorf("while parsing %s: %w", FileName, err)
+	}
+	if handoff.Version != fileVersion {
+		return nil, fmt.Errorf("%s has version %d, want %d", FileName, handoff.Version, fileVersion)
+	}
+	return &handoff, nil
+}

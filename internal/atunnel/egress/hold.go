@@ -39,6 +39,7 @@ type FrozenConn struct {
 	Conn            *net.TCPConn // actor-side socket; caller owns it now
 	UpSent          int64        // bytes written to the holder (confirmed by park)
 	DownWritten     int64        // bytes accepted by the actor socket (kernel), holder -> actor
+	HolderAddr      string       // holder replica that owns the conn; "" means the service address
 
 	holder *HolderClient
 }
@@ -50,7 +51,7 @@ func (fc FrozenConn) Drop(ctx context.Context) error {
 	if fc.holder == nil {
 		return fmt.Errorf("egress: connection %s has no holder", fc.ID)
 	}
-	return fc.holder.drop(ctx, fc.ID, fc.Destination)
+	return fc.holder.drop(ctx, fc.HolderAddr, fc.ID, fc.Destination)
 }
 
 // AdoptedConn is a restored actor connection to attach to its parked upstream.
@@ -59,13 +60,16 @@ type AdoptedConn struct {
 	Conn                *net.TCPConn
 	UpSent, DownWritten int64
 	UnsentTail          []byte // from tcprepair.Restore; written to Conn before new holder bytes
+	HolderAddr          string // FrozenConn.HolderAddr
 }
 
 // holdConn is one actor connection relayed through the holder.
 type holdConn struct {
 	id, destination string
-	actor           *net.TCPConn
-	holder          net.Conn
+	// holderAddr is the holder replica that owns the conn, or "".
+	holderAddr string
+	actor      *net.TCPConn
+	holder     net.Conn
 
 	upSent      atomic.Int64
 	downWritten atomic.Int64
@@ -85,8 +89,8 @@ type holdConn struct {
 	halfClosed bool
 }
 
-func newHoldConn(id, destination string, actor *net.TCPConn, holder net.Conn) *holdConn {
-	return &holdConn{id: id, destination: destination, actor: actor, holder: holder, done: make(chan struct{})}
+func newHoldConn(id, destination, holderAddr string, actor *net.TCPConn, holder net.Conn) *holdConn {
+	return &holdConn{id: id, destination: destination, holderAddr: holderAddr, actor: actor, holder: holder, done: make(chan struct{})}
 }
 
 func (c *holdConn) close() {
@@ -246,14 +250,14 @@ func (e *Proxy) openHold(active *activation, downstream *net.TCPConn) {
 	}
 	id := newConnID()
 	dialCtx, cancelDial := context.WithTimeout(active.ctx, e.tunnelOpenTimeout)
-	holder, err := active.holder.open(dialCtx, id, destination)
+	holder, holderAddr, err := active.holder.open(dialCtx, id, destination)
 	cancelDial()
 	if err != nil {
 		slog.WarnContext(active.ctx, "atunnel failed to open egress holder connection", slog.String("destination", destination), slog.Any("err", err))
 		_ = downstream.Close()
 		return
 	}
-	c := newHoldConn(id, destination, downstream, holder)
+	c := newHoldConn(id, destination, holderAddr, downstream, holder)
 	if !e.registerHold(active, c) {
 		// POC: a conn still opening when Freeze ran is closed.
 		c.abort()
@@ -352,7 +356,7 @@ func (e *Proxy) Freeze(ctx context.Context, actorUID string) ([]FrozenConn, erro
 				c.abort()
 				// Best effort, in case the holder parked it anyway.
 				dropCtx, cancel := context.WithTimeout(parkCtx, holderDropTimeout)
-				_ = active.holder.drop(dropCtx, c.id, c.destination)
+				_ = active.holder.drop(dropCtx, c.holderAddr, c.id, c.destination)
 				cancel()
 				return
 			}
@@ -380,7 +384,7 @@ func (e *Proxy) park(ctx context.Context, active *activation, c *holdConn) (Froz
 		return FrozenConn{}, fmt.Errorf("egress: connection is half-closed")
 	}
 	upSent, downWritten := c.upSent.Load(), c.downWritten.Load()
-	holderDown, err := active.holder.park(ctx, c.id, c.destination, upSent, downWritten)
+	holderDown, err := active.holder.park(ctx, c.holderAddr, c.id, c.destination, upSent, downWritten)
 	if err != nil {
 		return FrozenConn{}, err
 	}
@@ -392,12 +396,13 @@ func (e *Proxy) park(ctx context.Context, active *activation, c *holdConn) (Froz
 	if err := c.actor.SetDeadline(time.Time{}); err != nil {
 		return FrozenConn{}, fmt.Errorf("egress: clearing actor socket deadline: %w", err)
 	}
-	return FrozenConn{ID: c.id, Destination: c.destination, Conn: c.actor, UpSent: upSent, DownWritten: downWritten, holder: active.holder}, nil
+	return FrozenConn{ID: c.id, Destination: c.destination, Conn: c.actor, UpSent: upSent, DownWritten: downWritten, HolderAddr: c.holderAddr, holder: active.holder}, nil
 }
 
 // Adopt attaches restored actor sockets to their parked holder connections
 // and resumes copying, so they can be frozen again. It takes ownership of
-// every conn and closes the ones it cannot attach.
+// every conn and closes the ones it cannot attach. Conns attach in parallel,
+// so a holder replica that is gone costs one dial timeout, not one per conn.
 func (e *Proxy) Adopt(actorUID string, conns []AdoptedConn) error {
 	e.mu.Lock()
 	active := e.active[actorUID]
@@ -420,15 +425,19 @@ func (e *Proxy) Adopt(actorUID string, conns []AdoptedConn) error {
 		return err
 	}
 
-	var errs []error
-	for _, ac := range conns {
-		if err := e.adoptOne(active, ac); err != nil {
-			if ac.Conn != nil {
-				_ = ac.Conn.Close()
+	errs := make([]error, len(conns))
+	var wg sync.WaitGroup
+	for i, ac := range conns {
+		wg.Go(func() {
+			if err := e.adoptOne(active, ac); err != nil {
+				if ac.Conn != nil {
+					_ = ac.Conn.Close()
+				}
+				errs[i] = fmt.Errorf("egress: adopting connection %s: %w", ac.ID, err)
 			}
-			errs = append(errs, fmt.Errorf("egress: adopting connection %s: %w", ac.ID, err))
-		}
+		})
 	}
+	wg.Wait()
 	return errors.Join(errs...)
 }
 
@@ -440,12 +449,13 @@ func (e *Proxy) adoptOne(active *activation, ac AdoptedConn) error {
 		return fmt.Errorf("invalid offsets: up %d, down %d, unsent tail %d", ac.UpSent, ac.DownWritten, len(ac.UnsentTail))
 	}
 	ctx, cancel := context.WithTimeout(active.ctx, e.tunnelOpenTimeout)
-	holder, err := active.holder.attach(ctx, ac.ID, ac.Destination, ac.DownWritten, ac.UpSent)
+	holder, err := active.holder.attach(ctx, ac.HolderAddr, ac.ID, ac.Destination, ac.DownWritten, ac.UpSent)
 	cancel()
 	if err != nil {
 		return err
 	}
-	c := newHoldConn(ac.ID, ac.Destination, ac.Conn, holder)
+	// A later freeze parks at the same replica.
+	c := newHoldConn(ac.ID, ac.Destination, ac.HolderAddr, ac.Conn, holder)
 	c.upSent.Store(ac.UpSent)
 	// The unsent tail is already counted in DownWritten; count it again as it
 	// is written so a second freeze reports what the socket accepted.

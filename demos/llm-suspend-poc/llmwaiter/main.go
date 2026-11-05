@@ -18,29 +18,40 @@
 //
 // Environment:
 //
-//	TARGET_URL   required; the URL to GET
-//	START_DELAY  wait before the first call (default 10s)
-//	INTERVAL     0: one call, then idle (default); >0: wait this long after
-//	             each call and call again
+//	TARGET_URL    required; the http or https URL to GET
+//	START_DELAY   wait before the first round (default 10s)
+//	INTERVAL      0: one round, then idle (default); >0: wait this long after
+//	              each round and run another
+//	CONCURRENCY   parallel calls per round, each on its own connection
+//	              (default 1)
+//	TLS_INSECURE  1: do not verify the server certificate
+//	TLS_CA_FILE   PEM roots to trust instead of the system ones
+//	BALLAST_MB    allocate and fill this many MiB at start (default 0), to
+//	              grow the memory snapshot
 //
-// GET :8000/status returns the current or last call as JSON; GET :8000/healthz
-// is the wakeup probe.
+// GET :8000/status returns the current or last call, and the whole round
+// when CONCURRENCY > 1, as JSON; GET :8000/healthz is the wakeup probe.
 package main
 
 import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -69,10 +80,26 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	concurrency, err := intEnv("CONCURRENCY", 1, 1)
+	if err != nil {
+		log.Fatal(err)
+	}
+	ballastMB, err := intEnv("BALLAST_MB", 0, 0)
+	if err != nil {
+		log.Fatal(err)
+	}
+	tlsConfig, err := tlsConfigFromEnv()
+	if err != nil {
+		log.Fatal(err)
+	}
 
-	w := newWaiter(target, log.Default())
-	log.Printf("llmwaiter start target=%s startDelay=%s interval=%s ATE_POC_HOLD_EGRESS=%q",
-		target, startDelay, interval, os.Getenv("ATE_POC_HOLD_EGRESS"))
+	if ballastMB > 0 {
+		fillBallast(ballastMB, log.Default())
+	}
+	w := newWaiter(target, tlsConfig, log.Default())
+	log.Printf("llmwaiter start target=%s startDelay=%s interval=%s concurrency=%d ballastMB=%d tlsInsecure=%t tlsCAFile=%q ATE_POC_HOLD_EGRESS=%q",
+		target, startDelay, interval, concurrency, ballastMB, tlsConfig != nil && tlsConfig.InsecureSkipVerify,
+		os.Getenv("TLS_CA_FILE"), os.Getenv("ATE_POC_HOLD_EGRESS"))
 
 	go w.heartbeat(heartbeatInterval)
 	go func() {
@@ -82,7 +109,7 @@ func main() {
 
 	time.Sleep(startDelay)
 	for {
-		w.call(context.Background())
+		w.round(context.Background(), concurrency)
 		if interval <= 0 {
 			log.Printf("idle: INTERVAL=0, no more calls")
 			select {}
@@ -107,9 +134,72 @@ func durationEnv(name string, def time.Duration) (time.Duration, error) {
 	return d, nil
 }
 
+// intEnv parses an integer of at least minimum.
+func intEnv(name string, def, minimum int) (int, error) {
+	v := os.Getenv(name)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < minimum {
+		return 0, fmt.Errorf("%s=%q: want an integer >= %d", name, v, minimum)
+	}
+	return n, nil
+}
+
+// tlsConfigFromEnv returns nil, the transport's default, unless TLS_INSECURE
+// or TLS_CA_FILE is set.
+func tlsConfigFromEnv() (*tls.Config, error) {
+	insecure := os.Getenv("TLS_INSECURE") == "1"
+	caFile := os.Getenv("TLS_CA_FILE")
+	if !insecure && caFile == "" {
+		return nil, nil
+	}
+	cfg := &tls.Config{InsecureSkipVerify: insecure}
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("TLS_CA_FILE: %w", err)
+		}
+		cfg.RootCAs = x509.NewCertPool()
+		if !cfg.RootCAs.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("TLS_CA_FILE %s: no PEM certificates", caFile)
+		}
+	}
+	return cfg, nil
+}
+
+// ballast keeps the BALLAST_MB allocation alive for the life of the process.
+var ballast []byte
+
+func fillBallast(mb int, logger *log.Logger) {
+	start := time.Now()
+	ballast = make([]byte, mb<<20)
+	// Random bytes, so neither zero-page skipping nor compression can shrink
+	// the snapshot.
+	_, _ = rand.NewChaCha8([32]byte{'l', 'l', 'm', 'w', 'a', 'i', 't', 'e', 'r'}).Read(ballast) // never fails
+	logger.Printf("ballast mb=%d bytes=%d fill=random took=%s rss=%q",
+		mb, len(ballast), time.Since(start).Round(time.Millisecond), residentSet())
+}
+
+// residentSet returns VmRSS from /proc/self/status, or "unknown".
+func residentSet() string {
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return "unknown"
+	}
+	for line := range strings.Lines(string(status)) {
+		if v, ok := strings.CutPrefix(line, "VmRSS:"); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return "unknown"
+}
+
 // newClient returns a client that never gives up on a call: no overall
 // timeout, no response-header timeout, and a fresh connection per call.
-func newClient() *http.Client {
+// tlsConfig nil means the default verification against the system roots.
+func newClient(tlsConfig *tls.Config) *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
 			Proxy: nil,
@@ -119,6 +209,7 @@ func newClient() *http.Client {
 				Timeout:   30 * time.Second,
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
+			TLSClientConfig:    tlsConfig,
 			DisableKeepAlives:  true,
 			DisableCompression: true,
 			ForceAttemptHTTP2:  false,
@@ -149,13 +240,14 @@ type waiter struct {
 
 	heartbeats atomic.Int64
 
-	mu    sync.Mutex
-	calls int
-	last  result
+	mu      sync.Mutex
+	calls   int
+	rounds  int
+	results map[int]*result // by seq: the latest round's calls
 }
 
-func newWaiter(url string, logger *log.Logger) *waiter {
-	return &waiter{client: newClient(), url: url, log: logger}
+func newWaiter(url string, tlsConfig *tls.Config, logger *log.Logger) *waiter {
+	return &waiter{client: newClient(tlsConfig), url: url, log: logger, results: map[int]*result{}}
 }
 
 func (w *waiter) heartbeat(every time.Duration) {
@@ -180,10 +272,42 @@ func (w *waiter) heartbeat(every time.Duration) {
 	}
 }
 
-func (w *waiter) update(f func(*result)) {
+func (w *waiter) update(seq int, f func(*result)) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	f(&w.last)
+	f(w.results[seq])
+}
+
+// round runs n calls at once, each on its own connection, and waits for all
+// of them. With n == 1 it logs exactly what a single call logs.
+func (w *waiter) round(ctx context.Context, n int) []result {
+	w.mu.Lock()
+	w.rounds++
+	r := w.rounds
+	clear(w.results)
+	w.mu.Unlock()
+	if n == 1 {
+		return []result{w.call(ctx)}
+	}
+
+	w.log.Printf("round start round=%d concurrency=%d", r, n)
+	out := make([]result, n)
+	var wg sync.WaitGroup
+	for i := range out {
+		wg.Go(func() { out[i] = w.call(ctx) })
+	}
+	wg.Wait()
+	slices.SortFunc(out, func(a, b result) int { return a.Seq - b.Seq })
+	var ok int
+	var seqs []string
+	for _, res := range out {
+		seqs = append(seqs, strconv.Itoa(res.Seq))
+		if res.Verify == "ok" {
+			ok++
+		}
+	}
+	w.log.Printf("round done round=%d calls=%d ok=%d seqs=%s", r, n, ok, strings.Join(seqs, ","))
+	return out
 }
 
 // call makes one GET and returns its outcome. It never times out.
@@ -191,8 +315,8 @@ func (w *waiter) call(ctx context.Context) result {
 	w.mu.Lock()
 	w.calls++
 	start := time.Now()
-	w.last = result{Seq: w.calls, URL: w.url, InFlight: true, Start: start.UTC()}
 	seq := w.calls
+	w.results[seq] = &result{Seq: seq, URL: w.url, InFlight: true, Start: start.UTC()}
 	w.mu.Unlock()
 
 	elapsed := func() (wall, mono time.Duration) {
@@ -202,7 +326,7 @@ func (w *waiter) call(ctx context.Context) result {
 	finish := func(f func(*result)) result {
 		wall, mono := elapsed()
 		var out result
-		w.update(func(r *result) {
+		w.update(seq, func(r *result) {
 			r.InFlight = false
 			r.End = time.Now().UTC()
 			r.Elapsed = wall.String()
@@ -219,6 +343,12 @@ func (w *waiter) call(ctx context.Context) result {
 		GotConn: func(info httptrace.GotConnInfo) {
 			w.log.Printf("call conn seq=%d local=%s remote=%s", seq, info.Conn.LocalAddr(), info.Conn.RemoteAddr())
 		},
+		// The peer certificate hash matches slowserver's certSHA256 when TLS
+		// is end to end, with nothing terminating it on the way.
+		TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
+			w.log.Printf("call tls seq=%d version=%s cipher=%s peerCertSHA256=%s err=%v",
+				seq, tls.VersionName(cs.Version), tls.CipherSuiteName(cs.CipherSuite), peerCertSHA256(cs), err)
+		},
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, w.url, nil)
 	if err != nil {
@@ -231,7 +361,7 @@ func (w *waiter) call(ctx context.Context) result {
 	defer resp.Body.Close()
 	wall, _ := elapsed()
 	w.log.Printf("call headers seq=%d status=%d contentLength=%d after=%s", seq, resp.StatusCode, resp.ContentLength, wall)
-	w.update(func(r *result) { r.Status = resp.StatusCode })
+	w.update(seq, func(r *result) { r.Status = resp.StatusCode })
 
 	h := sha256.New()
 	var kept bytes.Buffer
@@ -247,7 +377,7 @@ func (w *waiter) call(ctx context.Context) result {
 			}
 			wall, _ := elapsed()
 			w.log.Printf("chunk seq=%d n=%d total=%d after=%s", seq, n, total, wall)
-			w.update(func(r *result) { r.Bytes = total })
+			w.update(seq, func(r *result) { r.Bytes = total })
 		}
 		if rerr == io.EOF {
 			break
@@ -270,6 +400,14 @@ func (w *waiter) call(ctx context.Context) result {
 	w.log.Printf("call done seq=%d status=%d bytes=%d sha256=%s elapsed=%s monoElapsed=%s verify=%s",
 		seq, out.Status, out.Bytes, out.SHA256, out.Elapsed, out.MonoElapsed, out.Verify)
 	return out
+}
+
+func peerCertSHA256(cs tls.ConnectionState) string {
+	if len(cs.PeerCertificates) == 0 {
+		return "none"
+	}
+	sum := sha256.Sum256(cs.PeerCertificates[0].Raw)
+	return hex.EncodeToString(sum[:])
 }
 
 func (w *waiter) failed(finish func(func(*result)) result, seq, status int, total int64, err error) result {
@@ -321,18 +459,24 @@ func verifyBody(body []byte) string {
 func (w *waiter) statusHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(rw http.ResponseWriter, _ *http.Request) {
-		io.WriteString(rw, "ok\n")
+		_, _ = io.WriteString(rw, "ok\n")
 	})
 	mux.HandleFunc("GET /status", func(rw http.ResponseWriter, _ *http.Request) {
 		w.mu.Lock()
 		body := struct {
-			Calls      int     `json:"calls"`
-			Heartbeats int64   `json:"heartbeats"`
-			Last       *result `json:"last,omitempty"`
+			Calls      int      `json:"calls"`
+			Heartbeats int64    `json:"heartbeats"`
+			Last       *result  `json:"last,omitempty"`
+			Round      []result `json:"round,omitempty"`
 		}{Calls: w.calls, Heartbeats: w.heartbeats.Load()}
-		if w.calls > 0 {
-			last := w.last
-			body.Last = &last
+		if last, ok := w.results[w.calls]; ok {
+			body.Last = new(*last)
+		}
+		if len(w.results) > 1 {
+			for _, r := range w.results {
+				body.Round = append(body.Round, *r)
+			}
+			slices.SortFunc(body.Round, func(a, b result) int { return a.Seq - b.Seq })
 		}
 		w.mu.Unlock()
 		rw.Header().Set("Content-Type", "application/json")

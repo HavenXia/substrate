@@ -32,6 +32,7 @@ import (
 	"go.ate.dev/substrate/cmd/ateworker-microvm/internal/kata"
 	"go.ate.dev/substrate/internal/ateworker"
 	"go.ate.dev/substrate/internal/ateworker/cgroup"
+	"go.ate.dev/substrate/internal/ateworker/egresshandoff"
 	"go.ate.dev/substrate/internal/ateworker/phaselog"
 	"go.ate.dev/substrate/internal/ateworkervalidation"
 	"go.ate.dev/substrate/internal/imagecache"
@@ -112,6 +113,24 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 				{Name: phaseTeardown, D: dTeardown},
 				{Name: phaseTotal, D: time.Since(tStart)},
 			})
+	}()
+
+	// POC: a MEMORY checkpoint of a hold-mode actor hands its egress
+	// connections over instead of closing them in Deactivate.
+	var handoff *egresshandoff.Frozen
+	if h := s.lookupActor(req.GetActorUid()); h != nil && scope == ateworkerpb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY {
+		s.actorsMu.RLock()
+		hold, network := h.holdEgress, h.network
+		s.actorsMu.RUnlock()
+		if hold && network != nil {
+			handoff = egresshandoff.Freeze(ctx, s.tunnel.Egress, req.GetActorUid(), network.Network.GatewayNetNS)
+		}
+	}
+	defer func() {
+		if err != nil {
+			handoff.Abort(ctx)
+		}
+		handoff.Release()
 	}()
 
 	if err := s.tunnel.Deactivate(ctx, attribution); err != nil {
@@ -231,6 +250,9 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
+	// POC: the guest is paused and saved. Before the listing below ships the
+	// handoff file, and before terminate unhosts the actor.
+	handoff.Dump(ctx, checkpointDir)
 
 	// Report exactly the files we wrote so atelet ships precisely this snapshot:
 	// for MEMORY, the CH snapshot (config.json + state.json + memory-ranges +

@@ -18,6 +18,8 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -162,6 +164,39 @@ func TestStreamFlushesEachLineAndEndsWithSummary(t *testing.T) {
 	want := sha256.Sum256(raw.Bytes())
 	if sum.Kind != "summary" || sum.Lines != 4 || sum.SHA256 != hex.EncodeToString(want[:]) {
 		t.Errorf("summary %+v does not match the 4 lines before it", sum)
+	}
+}
+
+// The HTTPS listener serves the same handlers with a generated certificate
+// that a client can trust as its own root.
+func TestHTTPSServesSameHandlersWithSelfSignedCert(t *testing.T) {
+	captureLog(t)
+	cert, err := selfSignedCert([]string{"localhost", "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewUnstartedServer(newMux())
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert.tls}}
+	srv.StartTLS()
+	defer srv.Close()
+
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(cert.pem) {
+		t.Fatal("generated PEM does not parse")
+	}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}}
+	resp, err := client.Get(srv.URL + "/slow?sec=0&bytes=100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || len(body) < 100 {
+		t.Errorf("status %d, %d bytes", resp.StatusCode, len(body))
+	}
+	peer := sha256.Sum256(resp.TLS.PeerCertificates[0].Raw)
+	if hex.EncodeToString(peer[:]) != cert.sha256 {
+		t.Errorf("peer certificate sha256 %x, want %s", peer, cert.sha256)
 	}
 }
 

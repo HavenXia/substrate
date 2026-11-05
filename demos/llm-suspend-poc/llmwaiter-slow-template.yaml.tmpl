@@ -13,9 +13,9 @@
 # limitations under the License.
 
 # ActorTemplate (protojson-shaped ateapi.ActorTemplate) for scenarios A and B:
-# one GET /slow?sec=60, held across a suspend.
-# poc.sh create fills in the ATESPACE, VERSION, IMAGE (llmwaiter by digest)
-# and TARGET_HOST placeholders.
+# one GET /slow?sec=${SEC}, held across a suspend.
+# poc.sh create fills in the ATESPACE, VERSION, IMAGE (llmwaiter by digest),
+# TARGET_HOST and SEC (default 60) placeholders.
 metadata:
   atespace: ${ATESPACE}
   name: llmwait-slow-${VERSION}
@@ -31,7 +31,7 @@ containers:
   - name: ATE_POC_HOLD_EGRESS
     value: "1"
   - name: TARGET_URL
-    value: "http://${TARGET_HOST}/slow?sec=60"
+    value: "http://${TARGET_HOST}/slow?sec=${SEC}"
   wakeupProbe:
     httpGet:
       path: /healthz

@@ -1,0 +1,56 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# ActorTemplate (protojson-shaped ateapi.ActorTemplate) for scenario G: one
+# client.messages.stream(...) call with the official anthropic Python SDK to
+# slowserver's fake Messages API, which thinks for SEC seconds and sends an
+# SSE ping every PING_EVERY seconds meanwhile. Held across a suspend.
+# poc.sh create fills in the ATESPACE, VERSION, IMAGE (sdkclient by digest),
+# TARGET_HOST, SEC (default 60) and PING_EVERY (default 5) placeholders.
+metadata:
+  atespace: ${ATESPACE}
+  name: sdkclient-sdk-${VERSION}
+workerSelector:
+  matchLabels:
+    workload: counter
+containers:
+- name: app
+  image: ${IMAGE}
+  command: ["python", "/app/sdkclient.py"]
+  env:
+  # POC: opt-in to held egress; ate-worker reads it from the container env.
+  - name: ATE_POC_HOLD_EGRESS
+    value: "1"
+  - name: ANTHROPIC_BASE_URL
+    value: "http://${TARGET_HOST}"
+  # slowserver ignores the key; the SDK only needs one.
+  - name: ANTHROPIC_API_KEY
+    value: "dummy"
+  - name: THINK_SECONDS
+    value: "${SEC}"
+  - name: PING_EVERY
+    value: "${PING_EVERY}"
+  wakeupProbe:
+    httpGet:
+      path: /healthz
+      port: 8000
+resources:
+  limits:
+    cpuMillicores: 500
+    memoryBytes: 268435456 # 256Mi
+snapshotConfig:
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY
+  # A golden snapshot would capture whatever connection was open at the time.
+  goldenSnapshotConfig:
+    mode: GOLDEN_SNAPSHOT_MODE_DISABLED

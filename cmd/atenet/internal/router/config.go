@@ -184,6 +184,8 @@ type routerConfig struct {
 	HolderListenAddr string
 	// HolderServingCert is the credential bundle the egress holder serves.
 	HolderServingCert string
+	// HolderParkedTTL is how long the holder keeps a parked conn.
+	HolderParkedTTL time.Duration
 
 	// CredentialProvider configures egress credential injection on the MITM leg.
 	// Only the egress gateway sets it, and only when injection is enabled: a
@@ -327,6 +329,9 @@ func (c routerConfig) validate() error {
 	}
 	if c.EgressPolicyCacheTTL < 0 {
 		return fmt.Errorf("--egress-policy-cache-ttl must not be negative, got %s (0 disables the cache)", c.EgressPolicyCacheTTL)
+	}
+	if c.HolderListenAddr != "" && c.HolderParkedTTL <= 0 {
+		return fmt.Errorf("--holder-parked-ttl must be positive, got %s", c.HolderParkedTTL)
 	}
 	if c.DrainDelay < 0 {
 		return fmt.Errorf("--drain-delay must not be negative, got %s", c.DrainDelay)
